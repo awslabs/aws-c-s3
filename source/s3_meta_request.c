@@ -1922,10 +1922,18 @@ void aws_s3_meta_request_send_request(struct aws_s3_meta_request *meta_request, 
         options.on_metrics = s_s3_meta_request_stream_metrics;
     }
     options.on_complete = s_s3_meta_request_stream_complete;
+    request->hedge_timeout_ms = 0;
     if (request->request_type == AWS_S3_REQUEST_TYPE_UPLOAD_PART &&
         aws_s3_meta_request_should_use_upload_part_timeout(meta_request)) {
         options.response_first_byte_timeout_ms = aws_atomic_load_int(&meta_request->client->upload_timeout_ms);
         request->upload_timeout_ms = (size_t)options.response_first_byte_timeout_ms;
+    } else if (aws_s3_client_get_object_hedging_applies(meta_request, request) && !request->hedge_fired) {
+        /* The value is 0 if the client cannot afford a hedge now. */
+        request->hedge_timeout_ms = aws_s3_client_get_object_hedging_timeout_ms(client);
+        options.response_first_byte_timeout_ms = request->hedge_timeout_ms;
+    }
+    if (request->send_data.metrics) {
+        request->send_data.metrics->crt_info_metrics.first_byte_timeout_ms = options.response_first_byte_timeout_ms;
     }
 
     struct aws_http_stream *stream =
@@ -2492,6 +2500,13 @@ static void s_s3_meta_request_send_request_finish(
 
     struct aws_s3_meta_request_vtable *vtable = meta_request->vtable;
     AWS_PRECONDITION(vtable);
+
+    if (aws_s3_client_get_object_hedging_applies(meta_request, request)) {
+        if (error_code == AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT && request->hedge_timeout_ms > 0) {
+            request->hedge_fired = true;
+        }
+        aws_s3_client_update_get_object_hedging(meta_request->client, request, error_code);
+    }
 
     vtable->send_request_finish(connection, stream, error_code);
 }
