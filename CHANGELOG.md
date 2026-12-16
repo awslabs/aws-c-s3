@@ -13,6 +13,7 @@
   - The mean time to first byte ages (EWMA, alpha 1/64), and the first timeout is the nearest-rank p90 of all warmup samples.
   - A response that starts before aws-c-http records the end of the request send has a time to first byte of 0. Before, the time was a very large unsigned value, and one such response could stop the timeout for the life of the client.
   - The `max` value of the `amz-sdk-request` header includes the hedge.
+  - Add `default_upload_part_hedging` to the client config. Set it to `AWS_TRIBOOL_TRUE` to give the UploadPart requests of `AWS_S3_META_REQUEST_TYPE_DEFAULT` meta requests the first-byte timeout. It is off by default, because the client cannot see the encryption of the upload that such a request belongs to, and a hedge of a part of an SSE-KMS, DSSE-KMS, or SSE-C upload can make CompleteMultipartUpload fail.
   - A PutObject request, which is the request of an upload that does not use a multipart upload, also gets a first-byte timeout, with its own controller and its own samples. Before, such a request had no first-byte timeout. A PutObject response that is not 2xx is not a sample. The client does not give the timeout to S3 Express requests. A hedge of a conditional write, for example `If-None-Match: *`, can get status 412 if S3 stored the object of the first attempt.
 
 ## [1.2.0]

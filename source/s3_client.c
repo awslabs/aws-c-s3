@@ -1165,6 +1165,15 @@ struct aws_s3_client *aws_s3_client_new(
         &client->synced_data.put_object_timeout, allocator, num_first_byte_timeout_warmup_samples);
     aws_atomic_init_int(&client->put_object_timeout_ms, 0);
 
+    *((bool *)&client->default_upload_part_hedging_enabled) =
+        client_config->default_upload_part_hedging == AWS_TRIBOOL_TRUE && !client->disable_retries;
+    if (client->default_upload_part_hedging_enabled) {
+        AWS_LOGF_INFO(
+            AWS_LS_S3_CLIENT,
+            "id=%p The UploadPart requests of DEFAULT meta requests get the first-byte timeout.",
+            (void *)client);
+    }
+
     /* Retries are already resolved here, and hedging depends on them. */
     *((bool *)&client->get_object_hedging_enabled) = s_resolve_get_object_hedging(allocator, client, client_config);
     aws_s3_first_byte_timeout_controller_init(

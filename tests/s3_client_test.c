@@ -370,10 +370,18 @@ TEST_CASE(meta_request_should_use_upload_part_timeout) {
 
     ASSERT_TRUE(aws_s3_meta_request_should_use_upload_part_timeout(meta_request));
 
-    /* An UploadPart sent as a DEFAULT meta request may belong to an upload of any encryption */
+    /* An UploadPart sent as a DEFAULT meta request may belong to an upload of any encryption. The caller decides. */
     meta_request->type = AWS_S3_META_REQUEST_TYPE_DEFAULT;
     ASSERT_FALSE(aws_s3_meta_request_should_use_upload_part_timeout(meta_request));
+    *((bool *)&client->default_upload_part_hedging_enabled) = true;
+    ASSERT_TRUE(aws_s3_meta_request_should_use_upload_part_timeout(meta_request));
+    meta_request->is_express = true;
+    ASSERT_FALSE(aws_s3_meta_request_should_use_upload_part_timeout(meta_request));
+    meta_request->is_express = false;
+    /* The setting has no effect on the parts of an auto-ranged put */
     meta_request->type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT;
+    *((bool *)&client->default_upload_part_hedging_enabled) = false;
+    ASSERT_TRUE(aws_s3_meta_request_should_use_upload_part_timeout(meta_request));
 
     /* S3 Express returns a random ETag for each upload */
     meta_request->is_express = true;

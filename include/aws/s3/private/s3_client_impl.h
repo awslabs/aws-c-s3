@@ -387,6 +387,10 @@ struct aws_s3_client {
     /* True if GET hedging is on. See `aws_s3_client_config.get_object_hedging`. */
     const bool get_object_hedging_enabled;
 
+    /* True if the UploadPart requests of DEFAULT meta requests get the first-byte timeout. See
+     * `aws_s3_client_config.default_upload_part_hedging`. */
+    const bool default_upload_part_hedging_enabled;
+
     /**
      * The first-byte timeout in ms for the next GET part request, or 0 for no timeout. The client writes it while
      * it holds the lock, after each change of `synced_data.get_object_timeout`. The send path reads it without the

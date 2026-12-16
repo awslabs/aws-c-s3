@@ -1558,6 +1558,7 @@ int aws_s3_tester_client_new(
         .retry_config.backoff_scale_factor_ms = options->backoff_scale_factor_ms,
         .retry_config.jitter_mode = options->jitter_mode,
         .get_object_hedging = options->get_object_hedging,
+        .default_upload_part_hedging = options->default_upload_part_hedging,
     };
     struct aws_http_proxy_options proxy_options = {
         .connection_type = AWS_HPCT_HTTP_FORWARD,

@@ -893,6 +893,23 @@ struct aws_s3_client_config {
      * turns hedging on. The default is off. Hedging is always off if retries are off (AWS_S3_RETRY_MODE_NONE).
      */
     enum aws_tribool get_object_hedging;
+
+    /**
+     * Whether the client gives the UploadPart requests of AWS_S3_META_REQUEST_TYPE_DEFAULT meta requests a first-byte
+     * timeout. If a part gets no response before the timeout, the client sends the part again at once on another
+     * connection. See `get_object_hedging` for the timeout, the budget, and the rules for a hedge.
+     *
+     * The default is AWS_TRIBOOL_UNSET, which is off. The client cannot see the encryption of the upload that such a
+     * request belongs to. For an SSE-KMS, DSSE-KMS, or SSE-C upload, or for an S3 Express upload, S3 gives a different
+     * ETag to each upload of the same part. If S3 completes the abandoned upload after the new one, the ETag that the
+     * caller sends to CompleteMultipartUpload does not match the stored part, and the upload fails with InvalidPart.
+     * Turn this on (AWS_TRIBOOL_TRUE) only if the caller knows that all of its multipart uploads have deterministic
+     * part ETags, that is, uploads to buckets without SSE-KMS, DSSE-KMS, or SSE-C encryption, and not to S3 Express.
+     * The setting has no effect on the UploadPart requests of AWS_S3_META_REQUEST_TYPE_PUT_OBJECT meta requests. The
+     * client decides for each of these uploads. The timeout is always off if retries are off
+     * (AWS_S3_RETRY_MODE_NONE).
+     */
+    enum aws_tribool default_upload_part_hedging;
 };
 
 struct aws_s3_checksum_config {

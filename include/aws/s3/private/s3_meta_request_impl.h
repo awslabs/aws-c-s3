@@ -652,8 +652,10 @@ void aws_s3_meta_request_send_request(struct aws_s3_meta_request *meta_request, 
  * uploads it again. S3 may still complete the abandoned upload after the new one, replacing the part. That is only
  * harmless when both uploads get the same ETag. Otherwise CompleteMultipartUpload fails with InvalidPart, as the ETag
  * we send no longer matches the stored part. Also false when retries are disabled, as the part can't be uploaded again.
- * Only auto-ranged put parts qualify. An UploadPart sent as a DEFAULT meta request belongs to an upload whose
- * encryption we can't see, as an SSE-KMS upload's UploadPart requests carry no SSE header. */
+ * Auto-ranged put parts qualify if their upload has deterministic part ETags. An UploadPart sent as a DEFAULT meta
+ * request belongs to an upload whose encryption we can't see, as an SSE-KMS upload's UploadPart requests carry no SSE
+ * header. Thus such a part qualifies only if the caller turned on
+ * `aws_s3_client_config.default_upload_part_hedging`. */
 AWS_S3_API
 bool aws_s3_meta_request_should_use_upload_part_timeout(const struct aws_s3_meta_request *meta_request);
 

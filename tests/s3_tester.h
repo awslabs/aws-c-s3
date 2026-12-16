@@ -156,6 +156,7 @@ struct aws_s3_tester_client_options {
     enum aws_exponential_backoff_jitter_mode jitter_mode;
     /* Passed straight through to aws_s3_client_config. */
     enum aws_tribool get_object_hedging;
+    enum aws_tribool default_upload_part_hedging;
 };
 
 /* should really break this up to a client setup, and a meta_request sending */
