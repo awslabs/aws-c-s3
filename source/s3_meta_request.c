@@ -1925,11 +1925,11 @@ void aws_s3_meta_request_send_request(struct aws_s3_meta_request *meta_request, 
     request->first_byte_timeout_ms = 0;
     /* The client hedges a request one time at most. Thus, the attempts after a hedge have no first-byte timeout. */
     if (!request->hedge_fired) {
-        if (aws_s3_client_upload_part_timeout_applies(meta_request, request)) {
+        if (aws_s3_client_upload_timeout_applies(meta_request, request)) {
             /* Note: For S3express, server responses random ETag. Killing the connection in the middle may cause
              * server receive two same part and result in confusing during complete MPU with etag doesn't match.
              * Disable the first byte timeout for s3 express.  */
-            request->first_byte_timeout_ms = aws_atomic_load_int(&meta_request->client->upload_timeout_ms);
+            request->first_byte_timeout_ms = aws_s3_client_get_upload_timeout_ms(meta_request->client, request);
         } else if (aws_s3_client_get_object_hedging_applies(meta_request, request)) {
             /* The value is 0 if the client cannot afford a hedge now. */
             request->first_byte_timeout_ms = aws_s3_client_get_object_hedging_timeout_ms(client);
@@ -2510,8 +2510,8 @@ static void s_s3_meta_request_send_request_finish(
     }
     /* Each request that can get a first-byte timeout gives its result to the controller of its type, so that each
      * hedge uses the budget. */
-    if (aws_s3_client_upload_part_timeout_applies(meta_request, request)) {
-        aws_s3_client_update_upload_part_timeout(meta_request->client, request, error_code);
+    if (aws_s3_client_upload_timeout_applies(meta_request, request)) {
+        aws_s3_client_update_upload_timeout(meta_request->client, request, error_code);
     } else if (aws_s3_client_get_object_hedging_applies(meta_request, request)) {
         aws_s3_client_update_get_object_hedging(meta_request->client, request, error_code);
     }

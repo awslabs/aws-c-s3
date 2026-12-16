@@ -640,8 +640,8 @@ struct aws_s3_client_config {
     /**
      * Retry strategy to use. If NULL, a default retry strategy will be used.
      *
-     * A part request that reaches its first-byte timeout (UploadPart, or GetObject with `get_object_hedging`) does not
-     * go through this strategy. The client sends it again at once, one time. See docs/Hedging.md.
+     * A request that reaches its first-byte timeout (UploadPart, PutObject, or GetObject with `get_object_hedging`)
+     * does not go through this strategy. The client sends it again at once, one time. See docs/Hedging.md.
      */
     struct aws_retry_strategy *retry_strategy;
 
@@ -877,11 +877,11 @@ struct aws_s3_client_config {
      * AWS_S3_META_REQUEST_TYPE_GET_OBJECT meta request that gets no response before a first-byte timeout, and
      * sends the request again at once on another connection.
      *
-     * GET hedging uses the same adaptive first-byte timeout as UploadPart requests, with separate samples. For the
-     * first max(10, ideal connection count) successes, the client sets no timeout. If the mean time to first byte of
-     * these successes is 5 s or more, the client does not hedge. If not, the timeout starts at max(p90, 1 s) and moves
-     * toward the mean time to first byte plus 700 ms. If more than 0.1% or 1% of the requests reach the timeout, the
-     * timeout increases. If the timeout becomes more than 5 s, the client stops the hedges.
+     * GET hedging uses the same adaptive first-byte timeout as UploadPart and PutObject requests, with separate
+     * samples. For the first max(10, ideal connection count) successes, the client sets no timeout. If the mean time to
+     * first byte of these successes is 5 s or more, the client does not hedge. If not, the timeout starts at max(p90, 1
+     * s) and moves toward the mean time to first byte plus 700 ms. If more than 0.1% or 1% of the requests reach the
+     * timeout, the timeout increases. If the timeout becomes more than 5 s, the client stops the hedges.
      *
      * A hedge does not wait for a backoff, does not use the retry quota, and does not count against the max retries.
      * This is also true for a retry_strategy that the caller gives. In AWS_S3_RETRY_MODE_ADAPTIVE, a hedge also does
@@ -2221,9 +2221,9 @@ AWS_S3_API
 uint32_t aws_s3_request_metrics_get_retry_attempt(const struct aws_s3_request_metrics *metrics);
 
 /**
- * Get the first-byte timeout of the attempt, in ms. The UploadPart timeout and GET hedging set it (see
- * `aws_s3_client_config.get_object_hedging`). Returns 0 if the attempt had no first-byte timeout. An attempt that
- * reached the timeout has the error code AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT.
+ * Get the first-byte timeout of the attempt, in ms. The UploadPart timeout, the PutObject timeout, and GET hedging set
+ * it (see `aws_s3_client_config.get_object_hedging`). Returns 0 if the attempt had no first-byte timeout. An attempt
+ * that reached the timeout has the error code AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT.
  */
 AWS_S3_API
 uint64_t aws_s3_request_metrics_get_first_byte_timeout_ms(const struct aws_s3_request_metrics *metrics);

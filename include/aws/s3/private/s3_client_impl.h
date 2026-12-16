@@ -372,9 +372,17 @@ struct aws_s3_client {
     const bool force_sequential_requests;
 
     /**
-     * Timeout in ms for upload request for request after sending to the response first byte received.
+     * The first-byte timeout in ms for the next UploadPart request, or 0 for no timeout. The time counts from the end
+     * of the request send to the first byte of the response. The client writes it while it holds the lock, after each
+     * change of `synced_data.upload_part_timeout`. The send path reads it without the lock.
      */
     struct aws_atomic_var upload_timeout_ms;
+
+    /**
+     * The first-byte timeout in ms for the next PutObject request, or 0 for no timeout. The client writes it while it
+     * holds the lock, after each change of `synced_data.put_object_timeout`. The send path reads it without the lock.
+     */
+    struct aws_atomic_var put_object_timeout_ms;
 
     /* True if GET hedging is on. See `aws_s3_client_config.get_object_hedging`. */
     const bool get_object_hedging_enabled;
@@ -477,6 +485,13 @@ struct aws_s3_client {
 
         /* The first-byte timeout of the UploadPart requests. The client copies its timeout to `upload_timeout_ms`. */
         struct aws_s3_first_byte_timeout_controller upload_part_timeout;
+
+        /**
+         * The first-byte timeout of the PutObject requests, which are the requests of an upload that does not use a
+         * multipart upload. The client copies its timeout to `put_object_timeout_ms`. It does not share samples with
+         * `upload_part_timeout`, because the object of a PutObject request is usually much smaller than a part.
+         */
+        struct aws_s3_first_byte_timeout_controller put_object_timeout;
 
         /**
          * The first-byte timeout of the GET part requests (GET hedging). The client copies its timeout to
@@ -604,24 +619,37 @@ void aws_s3_endpoint_destroy(struct aws_s3_endpoint *endpoint);
 AWS_S3_API
 extern const uint32_t g_min_num_connections;
 
+/**
+ * Gives the result of an UploadPart or PutObject request attempt to the controller of its request type. A PutObject
+ * attempt counts as a success only with a 2xx response. The controller of an UploadPart request counts each attempt
+ * without a transport error.
+ *
+ * Invoked from `s_s3_meta_request_send_request_finish`.
+ */
 AWS_S3_API
-void aws_s3_client_update_upload_part_timeout(
+void aws_s3_client_update_upload_timeout(
     struct aws_s3_client *client,
-    struct aws_s3_request *finished_upload_part_request,
+    struct aws_s3_request *finished_upload_request,
     int finished_error_code);
 
 /**
- * True if the UploadPart first-byte timeout applies to the request: the request is an UploadPart request, the meta
- * request is not for S3 Express, and retries are on.
+ * True if the upload first-byte timeout applies to the request: the request is an UploadPart request or a PutObject
+ * request, the meta request is not for S3 Express, and retries are on.
  */
 AWS_S3_API
-bool aws_s3_client_upload_part_timeout_applies(
+bool aws_s3_client_upload_timeout_applies(
     const struct aws_s3_meta_request *meta_request,
     const struct aws_s3_request *request);
 
 /**
+ * Gives the first-byte timeout in ms for the next attempt of an UploadPart or PutObject request, or 0 for no timeout.
+ */
+AWS_S3_API
+size_t aws_s3_client_get_upload_timeout_ms(const struct aws_s3_client *client, const struct aws_s3_request *request);
+
+/**
  * True if the client can give the request a first-byte timeout, and hedge the request if it reaches the timeout. This
- * is true for the UploadPart timeout and for GET hedging.
+ * is true for the upload timeout (UploadPart and PutObject) and for GET hedging.
  */
 AWS_S3_API
 bool aws_s3_client_first_byte_timeout_applies(

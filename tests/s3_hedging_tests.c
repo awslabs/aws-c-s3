@@ -453,7 +453,7 @@ static void s_warm_up_upload_part_timeout(struct aws_s3_client *client) {
     metrics.time_metrics.receive_start_timestamp_ns = (int64_t)s_ms_to_ns(10);
     metrics.time_metrics.receive_end_timestamp_ns = (int64_t)s_ms_to_ns(10);
     for (size_t i = 0; i < client->synced_data.upload_part_timeout.num_warmup_samples; ++i) {
-        aws_s3_client_update_upload_part_timeout(client, &mock_request, AWS_ERROR_SUCCESS);
+        aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_SUCCESS);
     }
 }
 
@@ -541,6 +541,194 @@ TEST_CASE(upload_part_hedging_once_per_part_mock_server) {
         allocator, "/upload_part_hedging_slow_part_twice", &duration_ms, &num_part_2_first_byte_timeouts));
 
     ASSERT_UINT_EQUALS(1, num_part_2_first_byte_timeouts);
+    /* A second hedge would end the upload after approximately 2 s. */
+    ASSERT_TRUE(duration_ms >= s_min_hedging_timeout_ms + s_mock_server_delay_ms);
+    return AWS_OP_SUCCESS;
+}
+
+/* Completes the PutObject warmup with fast requests, so that the timeout starts at the 1 s minimum. */
+static void s_warm_up_put_object_timeout(struct aws_s3_client *client) {
+    struct aws_s3_request mock_request;
+    struct aws_s3_request_metrics metrics;
+    AWS_ZERO_STRUCT(mock_request);
+    AWS_ZERO_STRUCT(metrics);
+    mock_request.request_type = AWS_S3_REQUEST_TYPE_PUT_OBJECT;
+    mock_request.send_data.response_status = AWS_HTTP_STATUS_CODE_200_OK;
+    mock_request.send_data.metrics = &metrics;
+    metrics.time_metrics.send_start_timestamp_ns = 0;
+    metrics.time_metrics.send_end_timestamp_ns = (int64_t)s_ms_to_ns(5);
+    metrics.time_metrics.receive_start_timestamp_ns = (int64_t)s_ms_to_ns(10);
+    metrics.time_metrics.receive_end_timestamp_ns = (int64_t)s_ms_to_ns(10);
+    for (size_t i = 0; i < client->synced_data.put_object_timeout.num_warmup_samples; ++i) {
+        aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_SUCCESS);
+    }
+}
+
+/* PutObject requests have their own controller. The UploadPart controller does not see them. */
+TEST_CASE(client_update_put_object_timeout_uses_its_own_controller) {
+    (void)ctx;
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+    struct aws_s3_client *client = NULL;
+    struct aws_s3_tester_client_options client_options = {
+        .part_size = MB_TO_BYTES(8),
+        .tls_usage = AWS_S3_TLS_DISABLED,
+    };
+    ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
+    struct aws_s3_request mock_request;
+    struct aws_s3_request_metrics metrics;
+    AWS_ZERO_STRUCT(mock_request);
+    AWS_ZERO_STRUCT(metrics);
+    mock_request.request_type = AWS_S3_REQUEST_TYPE_PUT_OBJECT;
+    mock_request.send_data.response_status = AWS_HTTP_STATUS_CODE_200_OK;
+    mock_request.send_data.metrics = &metrics;
+    metrics.time_metrics.send_end_timestamp_ns = (int64_t)s_ms_to_ns(5);
+    metrics.time_metrics.receive_start_timestamp_ns = (int64_t)s_ms_to_ns(10);
+    metrics.time_metrics.receive_end_timestamp_ns = (int64_t)s_ms_to_ns(10);
+
+    struct aws_s3_first_byte_timeout_controller *put_controller = &client->synced_data.put_object_timeout;
+    struct aws_s3_first_byte_timeout_controller *part_controller = &client->synced_data.upload_part_timeout;
+
+    /* A response that is not 2xx is not a sample. */
+    mock_request.send_data.response_status = AWS_HTTP_STATUS_CODE_412_PRECONDITION_FAILED;
+    aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_SUCCESS);
+    mock_request.send_data.response_status = AWS_HTTP_STATUS_CODE_503_SERVICE_UNAVAILABLE;
+    aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_SUCCESS);
+    ASSERT_UINT_EQUALS(0, put_controller->num_successful_requests);
+    ASSERT_UINT_EQUALS(0, aws_atomic_load_int(&client->put_object_timeout_ms));
+
+    s_warm_up_put_object_timeout(client);
+    ASSERT_UINT_EQUALS(put_controller->num_warmup_samples, put_controller->num_successful_requests);
+    ASSERT_UINT_EQUALS(s_hedging_timeout_ms, aws_atomic_load_int(&client->put_object_timeout_ms));
+    ASSERT_UINT_EQUALS(0, part_controller->num_successful_requests);
+    ASSERT_UINT_EQUALS(0, aws_atomic_load_int(&client->upload_timeout_ms));
+
+    /* The send path reads the timeout of the request type. */
+    ASSERT_UINT_EQUALS(s_hedging_timeout_ms, aws_s3_client_get_upload_timeout_ms(client, &mock_request));
+    mock_request.request_type = AWS_S3_REQUEST_TYPE_UPLOAD_PART;
+    ASSERT_UINT_EQUALS(0, aws_s3_client_get_upload_timeout_ms(client, &mock_request));
+
+    /* A timeout of a PutObject request counts for the PutObject controller only. */
+    mock_request.request_type = AWS_S3_REQUEST_TYPE_PUT_OBJECT;
+    mock_request.first_byte_timeout_ms = (size_t)s_hedging_timeout_ms;
+    aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
+    ASSERT_UINT_EQUALS(1, put_controller->num_timeouts);
+    ASSERT_UINT_EQUALS(0, part_controller->num_timeouts);
+
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+    return AWS_OP_SUCCESS;
+}
+
+/* An upload below the multipart threshold sends one PutObject request. */
+static int s_put_object_single_request_with_hedging(
+    struct aws_allocator *allocator,
+    const char *object_path,
+    uint64_t *out_duration_ms,
+    size_t *out_num_timeouts) {
+
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+    struct aws_s3_tester_client_options client_options = {
+        .part_size = MB_TO_BYTES(5),
+        .tls_usage = AWS_S3_TLS_DISABLED,
+        /* A retry through the retry strategy would wait 10 s. A hedge must not wait. */
+        .backoff_scale_factor_ms = 10000,
+        .jitter_mode = AWS_EXPONENTIAL_BACKOFF_JITTER_NONE,
+    };
+    struct aws_s3_client *client = NULL;
+    ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
+    s_warm_up_put_object_timeout(client);
+    ASSERT_UINT_EQUALS(s_hedging_timeout_ms, aws_atomic_load_int(&client->put_object_timeout_ms));
+
+    struct aws_s3_tester_meta_request_options put_options = {
+        .allocator = allocator,
+        .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .client = client,
+        .put_options =
+            {
+                .object_size_mb = 1, /* Below the part size, so one PutObject request. */
+                .object_path_override = aws_byte_cursor_from_c_str(object_path),
+            },
+        .mock_server = true,
+        .validate_type = AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_SUCCESS,
+    };
+    struct aws_s3_meta_request_test_results out_results;
+    aws_s3_meta_request_test_results_init(&out_results, allocator);
+
+    uint64_t start_ns = 0;
+    aws_high_res_clock_get_ticks(&start_ns);
+    ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &put_options, &out_results));
+    uint64_t end_ns = 0;
+    aws_high_res_clock_get_ticks(&end_ns);
+
+    ASSERT_UINT_EQUALS(AWS_ERROR_SUCCESS, out_results.finished_error_code);
+    *out_duration_ms = aws_timestamp_convert(end_ns - start_ns, AWS_TIMESTAMP_NANOS, AWS_TIMESTAMP_MILLIS, NULL);
+
+    /* The first attempt has the first-byte timeout. The attempts after a hedge have none. */
+    struct hedging_attempt_info attempts[16];
+    size_t num_attempts = 0;
+    ASSERT_SUCCESS(s_get_attempts(&tester, &out_results, attempts, AWS_ARRAY_SIZE(attempts), &num_attempts));
+    size_t num_put_object_attempts = 0;
+    *out_num_timeouts = 0;
+    for (size_t i = 0; i < num_attempts; ++i) {
+        const struct hedging_attempt_info *attempt = &attempts[i];
+        if (attempt->request_type != AWS_S3_REQUEST_TYPE_PUT_OBJECT) {
+            ASSERT_UINT_EQUALS(0, attempt->first_byte_timeout_ms);
+            continue;
+        }
+        ++num_put_object_attempts;
+        if (attempt->error_code == AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT) {
+            ++*out_num_timeouts;
+        }
+        if (attempt->retry_attempt == 0) {
+            ASSERT_TRUE(attempt->first_byte_timeout_ms >= s_min_hedging_timeout_ms);
+            ASSERT_TRUE(attempt->first_byte_timeout_ms <= s_hedging_timeout_ms);
+        } else {
+            ASSERT_UINT_EQUALS(0, attempt->first_byte_timeout_ms);
+        }
+    }
+    ASSERT_TRUE(num_put_object_attempts > 0);
+
+    /* The PutObject controller counted the hedge, and the UploadPart controller saw nothing. */
+    aws_s3_client_lock_synced_data(client);
+    uint64_t num_put_timeouts = client->synced_data.put_object_timeout.num_timeouts;
+    uint64_t num_part_samples = client->synced_data.upload_part_timeout.num_successful_requests;
+    aws_s3_client_unlock_synced_data(client);
+    ASSERT_UINT_EQUALS(*out_num_timeouts, num_put_timeouts);
+    ASSERT_UINT_EQUALS(0, num_part_samples);
+
+    aws_s3_meta_request_test_results_clean_up(&out_results);
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+    return AWS_OP_SUCCESS;
+}
+
+/* The first attempt answers after 3 s. The client hedges it after 1 s, and the new attempt gets a fast answer. */
+TEST_CASE(put_object_hedging_mock_server) {
+    (void)ctx;
+    uint64_t duration_ms = 0;
+    size_t num_timeouts = 0;
+    ASSERT_SUCCESS(s_put_object_single_request_with_hedging(
+        allocator, "/put_object_hedging_slow_put", &duration_ms, &num_timeouts));
+
+    ASSERT_UINT_EQUALS(1, num_timeouts);
+    ASSERT_TRUE(duration_ms >= s_min_hedging_timeout_ms);
+    /* Shorter than the delay of the slow answer and than the 10 s backoff of the retry strategy. */
+    ASSERT_TRUE(duration_ms < s_mock_server_delay_ms);
+    return AWS_OP_SUCCESS;
+}
+
+/* The first two attempts answer after 3 s. The client hedges the first attempt only, and waits for the slow answer to
+ * the second attempt. */
+TEST_CASE(put_object_hedging_once_per_request_mock_server) {
+    (void)ctx;
+    uint64_t duration_ms = 0;
+    size_t num_timeouts = 0;
+    ASSERT_SUCCESS(s_put_object_single_request_with_hedging(
+        allocator, "/put_object_hedging_slow_put_twice", &duration_ms, &num_timeouts));
+
+    ASSERT_UINT_EQUALS(1, num_timeouts);
     /* A second hedge would end the upload after approximately 2 s. */
     ASSERT_TRUE(duration_ms >= s_min_hedging_timeout_ms + s_mock_server_delay_ms);
     return AWS_OP_SUCCESS;

@@ -1161,6 +1161,9 @@ struct aws_s3_client *aws_s3_client_new(
         aws_max_u32(client->ideal_connection_count, AWS_S3_FIRST_BYTE_TIMEOUT_MIN_WARMUP_SAMPLES);
     aws_s3_first_byte_timeout_controller_init(
         &client->synced_data.upload_part_timeout, allocator, num_first_byte_timeout_warmup_samples);
+    aws_s3_first_byte_timeout_controller_init(
+        &client->synced_data.put_object_timeout, allocator, num_first_byte_timeout_warmup_samples);
+    aws_atomic_init_int(&client->put_object_timeout_ms, 0);
 
     /* Retries are already resolved here, and hedging depends on them. */
     *((bool *)&client->get_object_hedging_enabled) = s_resolve_get_object_hedging(allocator, client, client_config);
@@ -1363,6 +1366,7 @@ static void s_s3_client_finish_destroy_default(struct aws_s3_client *client) {
     client->buffer_pool = aws_s3_buffer_pool_release(client->buffer_pool);
 
     aws_s3_first_byte_timeout_controller_clean_up(&client->synced_data.upload_part_timeout);
+    aws_s3_first_byte_timeout_controller_clean_up(&client->synced_data.put_object_timeout);
     aws_s3_first_byte_timeout_controller_clean_up(&client->synced_data.get_object_timeout);
 
     aws_mem_release(client->allocator, client->network_interface_names_cursor_array);
@@ -3776,68 +3780,98 @@ static bool s_get_response_to_first_byte_time_ns(const struct aws_s3_request *re
 }
 
 /**
- * Gives the result of an UploadPart request to the UploadPart first-byte timeout controller. See
+ * Gives the result of an UploadPart or PutObject request to the first-byte timeout controller of its request type. See
  * `struct aws_s3_first_byte_timeout_controller` for the algorithm.
  *
  * Invoked from `s_s3_meta_request_send_request_finish`.
  */
-void aws_s3_client_update_upload_part_timeout(
+void aws_s3_client_update_upload_timeout(
     struct aws_s3_client *client,
-    struct aws_s3_request *finished_upload_part_request,
+    struct aws_s3_request *finished_upload_request,
     int finished_error_code) {
 
+    bool is_put_object = finished_upload_request->request_type == AWS_S3_REQUEST_TYPE_PUT_OBJECT;
+    const char *name = is_put_object ? "PutObject" : "UploadPart";
+    struct aws_atomic_var *timeout_ms_atomic =
+        is_put_object ? &client->put_object_timeout_ms : &client->upload_timeout_ms;
+
     aws_s3_client_lock_synced_data(client);
-    struct aws_s3_first_byte_timeout_controller *controller = &client->synced_data.upload_part_timeout;
+    struct aws_s3_first_byte_timeout_controller *controller =
+        is_put_object ? &client->synced_data.put_object_timeout : &client->synced_data.upload_part_timeout;
     if (controller->stop_timeout) {
         /* Timeout was disabled */
         goto unlock;
     }
 
-    struct aws_s3_request_metrics *metrics = finished_upload_part_request->send_data.metrics;
+    struct aws_s3_request_metrics *metrics = finished_upload_request->send_data.metrics;
     size_t current_timeout_ms = controller->timeout_ms;
     bool was_warm = s_first_byte_timeout_is_warm(controller);
 
     switch (finished_error_code) {
         case AWS_ERROR_SUCCESS: {
+            /* A PutObject request has one response, and a fast error response, for example 412 or 503, is not a sample
+             * of the time that S3 needs to store the object. */
+            int response_status = finished_upload_request->send_data.response_status;
+            if (is_put_object && (response_status < 200 || response_status >= 300)) {
+                break;
+            }
             /* The request time is the time from the start of the request send to the end of the response. */
             uint64_t request_time_ns =
                 metrics->time_metrics.receive_end_timestamp_ns - metrics->time_metrics.send_start_timestamp_ns;
             /* A successful request has both timestamps. */
             uint64_t response_to_first_byte_time_ns = 0;
-            s_get_response_to_first_byte_time_ns(finished_upload_part_request, &response_to_first_byte_time_ns);
+            s_get_response_to_first_byte_time_ns(finished_upload_request, &response_to_first_byte_time_ns);
             aws_s3_first_byte_timeout_controller_record_success(
                 controller, request_time_ns, response_to_first_byte_time_ns);
             break;
         }
         case AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT:
             if (aws_s3_first_byte_timeout_controller_record_timeout(
-                    controller, finished_upload_part_request->first_byte_timeout_ms)) {
+                    controller, finished_upload_request->first_byte_timeout_ms)) {
                 AWS_LOGF_WARN(
                     AWS_LS_S3_CLIENT,
-                    "id=%p Client upload part timeout rate is larger than expected, current timeout is %zu, bump it "
+                    "id=%p Client %s timeout rate is larger than expected, current timeout is %zu, bump it "
                     "up. Request original timeout is: %zu",
                     (void *)client,
+                    name,
                     current_timeout_ms,
-                    finished_upload_part_request->first_byte_timeout_ms);
+                    finished_upload_request->first_byte_timeout_ms);
             }
             break;
         default:
             break;
     }
 
-    s_store_first_byte_timeout(client, controller, &client->upload_timeout_ms, "UploadPart", was_warm);
+    s_store_first_byte_timeout(client, controller, timeout_ms_atomic, name, was_warm);
 
 unlock:
     aws_s3_client_unlock_synced_data(client);
 }
 
-bool aws_s3_client_upload_part_timeout_applies(
+bool aws_s3_client_upload_timeout_applies(
     const struct aws_s3_meta_request *meta_request,
     const struct aws_s3_request *request) {
     AWS_PRECONDITION(meta_request);
     AWS_PRECONDITION(request);
-    return request->request_type == AWS_S3_REQUEST_TYPE_UPLOAD_PART &&
-           aws_s3_meta_request_should_use_upload_part_timeout(meta_request);
+    if (request->request_type == AWS_S3_REQUEST_TYPE_UPLOAD_PART) {
+        return aws_s3_meta_request_should_use_upload_part_timeout(meta_request);
+    }
+    /* An upload that does not use a multipart upload sends one PutObject request. Two uploads of the object store the
+     * same object, and no CompleteMultipartUpload request compares ETags. Thus, the ETag rules of
+     * aws_s3_meta_request_should_use_upload_part_timeout() do not apply. */
+    if (request->request_type == AWS_S3_REQUEST_TYPE_PUT_OBJECT) {
+        return !meta_request->is_express && !meta_request->client->disable_retries;
+    }
+    return false;
+}
+
+size_t aws_s3_client_get_upload_timeout_ms(const struct aws_s3_client *client, const struct aws_s3_request *request) {
+    AWS_PRECONDITION(client);
+    AWS_PRECONDITION(request);
+    if (request->request_type == AWS_S3_REQUEST_TYPE_PUT_OBJECT) {
+        return aws_atomic_load_int(&client->put_object_timeout_ms);
+    }
+    return aws_atomic_load_int(&client->upload_timeout_ms);
 }
 
 bool aws_s3_client_get_object_hedging_applies(
@@ -3853,7 +3887,7 @@ bool aws_s3_client_get_object_hedging_applies(
 bool aws_s3_client_first_byte_timeout_applies(
     const struct aws_s3_meta_request *meta_request,
     const struct aws_s3_request *request) {
-    return aws_s3_client_upload_part_timeout_applies(meta_request, request) ||
+    return aws_s3_client_upload_timeout_applies(meta_request, request) ||
            aws_s3_client_get_object_hedging_applies(meta_request, request);
 }
 

@@ -62,14 +62,14 @@ static int s_starts_upload_retry(struct aws_s3_client *client, struct aws_s3_req
     size_t p90_count = init_count / 10 + 1;
     for (size_t i = 0; i < init_count - p90_count; i++) {
         /* With 90% of the average request time. */
-        aws_s3_client_update_upload_part_timeout(client, mock_request, AWS_ERROR_SUCCESS);
+        aws_s3_client_update_upload_timeout(client, mock_request, AWS_ERROR_SUCCESS);
     }
 
     uint64_t one_sec_time_ns = aws_timestamp_convert(1, AWS_TIMESTAMP_SECS, AWS_TIMESTAMP_NANOS, NULL); /* 1 Secs */
     s_init_mock_s3_request_upload_part_timeout(mock_request, 0, one_sec_time_ns, one_sec_time_ns);
     for (size_t i = 0; i < p90_count; i++) {
         /* 10 percent of the request takes 1 sec */
-        aws_s3_client_update_upload_part_timeout(client, mock_request, AWS_ERROR_SUCCESS);
+        aws_s3_client_update_upload_timeout(client, mock_request, AWS_ERROR_SUCCESS);
     }
     /* Check that retry should be turned off */
     ASSERT_FALSE(client->synced_data.upload_part_timeout.stop_timeout);
@@ -110,10 +110,10 @@ TEST_CASE(client_update_upload_part_timeout) {
         s_init_mock_s3_request_upload_part_timeout(&mock_request, 0, large_time_ns, average_time_ns);
 
         /* If request timeout happened before the retry started, it has no effects. */
-        aws_s3_client_update_upload_part_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
+        aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
         for (size_t i = 0; i < init_count; i++) {
             /* Mock a number of requests completed with the large time for the request */
-            aws_s3_client_update_upload_part_timeout(client, &mock_request, AWS_ERROR_SUCCESS);
+            aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_SUCCESS);
         }
 
         ASSERT_TRUE(client->synced_data.upload_part_timeout.stop_timeout);
@@ -128,7 +128,7 @@ TEST_CASE(client_update_upload_part_timeout) {
             /* Mock a number of requests completed with the large time for the request */
             uint64_t time_ns = aws_timestamp_convert(i, AWS_TIMESTAMP_MILLIS, AWS_TIMESTAMP_NANOS, NULL);
             s_init_mock_s3_request_upload_part_timeout(&mock_request, 0, time_ns, time_ns);
-            aws_s3_client_update_upload_part_timeout(client, &mock_request, AWS_ERROR_SUCCESS);
+            aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_SUCCESS);
         }
 
         size_t current_timeout_ms = aws_atomic_load_int(&client->upload_timeout_ms);
@@ -143,7 +143,7 @@ TEST_CASE(client_update_upload_part_timeout) {
             /* Mock a number of requests completed with the large time for the request */
             uint64_t time_ns = aws_timestamp_convert(i, AWS_TIMESTAMP_MILLIS, AWS_TIMESTAMP_NANOS, NULL);
             s_init_mock_s3_request_upload_part_timeout(&mock_request, 0, time_ns, time_ns);
-            aws_s3_client_update_upload_part_timeout(client, &mock_request, AWS_ERROR_SUCCESS);
+            aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_SUCCESS);
         }
 
         size_t current_timeout_ms = aws_atomic_load_int(&client->upload_timeout_ms);
@@ -170,7 +170,7 @@ TEST_CASE(client_update_upload_part_timeout) {
          */
         for (size_t i = 0; i < 1000; i++) {
             /* Mock a number of requests completed with the large time for the request */
-            aws_s3_client_update_upload_part_timeout(client, &mock_request, AWS_ERROR_SUCCESS);
+            aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_SUCCESS);
         }
         size_t current_timeout_ms = aws_atomic_load_int(&client->upload_timeout_ms);
         ASSERT_UINT_EQUALS(
@@ -181,7 +181,7 @@ TEST_CASE(client_update_upload_part_timeout) {
         /* will not change after another 1k run */
         for (size_t i = 0; i < 1000; i++) {
             /* Mock a number of requests completed with the large time for the request */
-            aws_s3_client_update_upload_part_timeout(client, &mock_request, AWS_ERROR_SUCCESS);
+            aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_SUCCESS);
         }
         ASSERT_FALSE(client->synced_data.upload_part_timeout.stop_timeout);
         current_timeout_ms = aws_atomic_load_int(&client->upload_timeout_ms);
@@ -205,13 +205,13 @@ TEST_CASE(client_update_upload_part_timeout) {
 
         /* Update the timeout as the rate is larger than 0.1% */
         s_init_mock_s3_request_upload_part_timeout(&mock_request, 1000 /*original_upload_timeout_ms*/, 0, 0);
-        aws_s3_client_update_upload_part_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
+        aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
         size_t current_timeout_ms = aws_atomic_load_int(&client->upload_timeout_ms);
         /* 1.1 secs */
         ASSERT_UINT_EQUALS(1100, current_timeout_ms);
         /* The same timeout applied to multiple requests made before, and the timeout happened right after we already
          * updated it. The timeout will not be updated again. */
-        aws_s3_client_update_upload_part_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
+        aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
         ASSERT_FALSE(client->synced_data.upload_part_timeout.stop_timeout);
         current_timeout_ms = aws_atomic_load_int(&client->upload_timeout_ms);
         /* 1.1 secs, still */
@@ -234,17 +234,17 @@ TEST_CASE(client_update_upload_part_timeout) {
             &mock_request, 1000 /*original_upload_timeout_ms*/, real_response_time_ns, real_response_time_ns);
 
         /* First failure will not change the timeout, as we use the ceiling of 1% rate */
-        aws_s3_client_update_upload_part_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
+        aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
         size_t current_timeout_ms = s_upload_part_timeout_value_ms(client);
         ASSERT_UINT_EQUALS(1000, current_timeout_ms);
 
         /* Updated at the second timeout */
-        aws_s3_client_update_upload_part_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
+        aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
         current_timeout_ms = s_upload_part_timeout_value_ms(client);
         ASSERT_UINT_EQUALS(2000, current_timeout_ms);
         /* The rest of the batch failure will not affect the timeout */
         for (size_t i = 0; i < 10; i++) {
-            aws_s3_client_update_upload_part_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
+            aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
         }
         current_timeout_ms = s_upload_part_timeout_value_ms(client);
         /* still 2 secs */
@@ -257,7 +257,7 @@ TEST_CASE(client_update_upload_part_timeout) {
             real_response_time_ns,
             real_response_time_ns);
         for (size_t i = 0; i < 10; i++) {
-            aws_s3_client_update_upload_part_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
+            aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
         }
         current_timeout_ms = s_upload_part_timeout_value_ms(client);
         /* 3 secs now */
@@ -270,9 +270,9 @@ TEST_CASE(client_update_upload_part_timeout) {
             real_response_time_ns,
             real_response_time_ns);
         /* 1 failure, and others all succeed */
-        aws_s3_client_update_upload_part_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
+        aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
         for (size_t i = 0; i < 10; i++) {
-            aws_s3_client_update_upload_part_timeout(client, &mock_request, AWS_ERROR_SUCCESS);
+            aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_SUCCESS);
         }
         /* still 3 secs */
         current_timeout_ms = s_upload_part_timeout_value_ms(client);
@@ -290,8 +290,8 @@ TEST_CASE(client_update_upload_part_timeout) {
 
         for (size_t i = 0; i < 10; i++) {
             /* Make two continuous timeout request with updated timeout */
-            aws_s3_client_update_upload_part_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
-            aws_s3_client_update_upload_part_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
+            aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
+            aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT);
             size_t current_timeout_ms = s_upload_part_timeout_value_ms(client);
             s_init_mock_s3_request_upload_part_timeout(
                 &mock_request, current_timeout_ms /*original_upload_timeout_ms*/, 0, 0);
@@ -338,7 +338,7 @@ TEST_CASE(client_update_upload_part_timeout_counts_a_response_before_the_send_en
     for (size_t i = 0; i < 100; i++) {
         /* Each second response starts 1 ms after the end of the send. */
         metrics.time_metrics.receive_start_timestamp_ns = i % 2 == 0 ? send_end_ns - 1 : send_end_ns + one_ms_ns;
-        aws_s3_client_update_upload_part_timeout(client, &mock_request, AWS_ERROR_SUCCESS);
+        aws_s3_client_update_upload_timeout(client, &mock_request, AWS_ERROR_SUCCESS);
     }
 
     ASSERT_FALSE(client->synced_data.upload_part_timeout.stop_timeout);
