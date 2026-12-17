@@ -5577,6 +5577,8 @@ struct upload_part_timeout_test_options {
     bool resume;
     /* Send one UploadPart as a DEFAULT meta request, as SDKs do for a caller's own multipart upload */
     bool default_upload_part;
+    /* Turn on the first-byte timeout for the UploadPart requests of DEFAULT meta requests */
+    bool default_upload_part_hedging;
     bool expect_timeout;
 };
 
@@ -5591,6 +5593,7 @@ static int s_test_upload_part_timeout_mock_server(
     struct aws_s3_tester_client_options client_options = {
         .part_size = MB_TO_BYTES(5),
         .tls_usage = AWS_S3_TLS_DISABLED,
+        .default_upload_part_hedging = options->default_upload_part_hedging ? AWS_TRIBOOL_TRUE : AWS_TRIBOOL_UNSET,
     };
     struct aws_s3_client *client = NULL;
     ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
@@ -5723,6 +5726,18 @@ TEST_CASE(upload_part_timeout_skipped_default_upload_part_mock_server) {
         .object_path = "/upload_part_timeout_default_upload_part?partNumber=1&uploadId=upload_id",
         .default_upload_part = true,
         .expect_timeout = false,
+    };
+    return s_test_upload_part_timeout_mock_server(allocator, &options);
+}
+
+/* The caller turned on the timeout for the UploadPart requests of DEFAULT meta requests, so they keep it */
+TEST_CASE(upload_part_timeout_default_upload_part_hedging_mock_server) {
+    (void)ctx;
+    struct upload_part_timeout_test_options options = {
+        .object_path = "/upload_part_timeout_default_upload_part?partNumber=1&uploadId=upload_id",
+        .default_upload_part = true,
+        .default_upload_part_hedging = true,
+        .expect_timeout = true,
     };
     return s_test_upload_part_timeout_mock_server(allocator, &options);
 }
