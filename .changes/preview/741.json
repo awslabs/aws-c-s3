@@ -1,0 +1,5 @@
+{
+  "pr": 741,
+  "type": "feat",
+  "summary": "Async uploads can use `aws_s3_meta_request_set_initial_write_buffer()` to append to a partially filled first part without copying the bytes already buffered."
+}
