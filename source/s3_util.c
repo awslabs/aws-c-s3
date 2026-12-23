@@ -22,6 +22,13 @@
 #    pragma warning(disable : 4996)
 #endif
 
+/* Defined by the build system from the VERSION file (see CMakeLists.txt) so the version reported in the
+ * user agent cannot drift from the released version. The fallback only applies to builds that do not go
+ * through our CMakeLists. */
+#ifndef AWS_S3_CLIENT_VERSION
+#    define AWS_S3_CLIENT_VERSION "unknown"
+#endif
+
 const struct aws_byte_cursor g_s3_client_version = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL(AWS_S3_CLIENT_VERSION);
 const struct aws_byte_cursor g_s3_service_name = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("s3");
 const struct aws_byte_cursor g_s3express_service_name = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("s3express");
@@ -50,13 +57,14 @@ const struct aws_byte_cursor g_sdk_checksum_algorithm_header_name =
     AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("x-amz-sdk-checksum-algorithm");
 const struct aws_byte_cursor g_accept_ranges_header_name = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("accept-ranges");
 const struct aws_byte_cursor g_acl_header_name = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("x-amz-acl");
-const struct aws_byte_cursor g_mp_parts_count_header_name =
-    AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("x-amz-mp-parts-count");
 const struct aws_byte_cursor g_post_method = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("POST");
 const struct aws_byte_cursor g_head_method = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("HEAD");
 const struct aws_byte_cursor g_delete_method = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("DELETE");
 
 const struct aws_byte_cursor g_user_agent_header_name = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("User-Agent");
+const struct aws_byte_cursor g_amz_sdk_invocation_id_header_name =
+    AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("amz-sdk-invocation-id");
+const struct aws_byte_cursor g_amz_sdk_request_header_name = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("amz-sdk-request");
 const struct aws_byte_cursor g_user_agent_header_product_name =
     AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("CRTS3NativeClient");
 const struct aws_byte_cursor g_user_agent_header_platform = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("platform");
@@ -333,31 +341,6 @@ void aws_s3_init_default_signing_config(
     signing_config->signed_body_value = g_aws_signed_body_value_unsigned_payload;
 }
 
-static struct aws_byte_cursor s_quote_entity_literal = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("&quot;");
-static struct aws_byte_cursor s_quote_literal = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("\"");
-
-struct aws_byte_buf aws_replace_quote_entities(struct aws_allocator *allocator, struct aws_byte_cursor src) {
-    struct aws_byte_buf out_buf;
-    aws_byte_buf_init(&out_buf, allocator, src.len);
-
-    for (size_t i = 0; i < src.len; ++i) {
-        size_t chars_remaining = src.len - i;
-
-        if (chars_remaining >= s_quote_entity_literal.len &&
-            !strncmp((const char *)&src.ptr[i], (const char *)s_quote_entity_literal.ptr, s_quote_entity_literal.len)) {
-            /* Append quote */
-            aws_byte_buf_append(&out_buf, &s_quote_literal);
-            i += s_quote_entity_literal.len - 1;
-        } else {
-            /* Append character */
-            struct aws_byte_cursor character_cursor = aws_byte_cursor_from_array(&src.ptr[i], 1);
-            aws_byte_buf_append(&out_buf, &character_cursor);
-        }
-    }
-
-    return out_buf;
-}
-
 struct aws_string *aws_strip_quotes(struct aws_allocator *allocator, struct aws_byte_cursor in_cur) {
 
     if (in_cur.len >= 2 && in_cur.ptr[0] == '"' && in_cur.ptr[in_cur.len - 1] == '"') {
@@ -378,19 +361,62 @@ int aws_last_error_or_unknown(void) {
     return error;
 }
 
-void aws_s3_add_user_agent_header(struct aws_allocator *allocator, struct aws_http_message *message) {
-    AWS_PRECONDITION(allocator);
-    AWS_PRECONDITION(message);
+/* Map of feature ID flag -> User-Agent metric ID string. Order matches the enum definition
+ * and determines the emission order in the m/ section. */
+static const struct {
+    uint32_t flag;
+    const char *id;
+} s_feature_id_strings[] = {
+    {AWS_S3_FEATURE_ID_CUSTOM_PART_SIZE, "AX"},
+    {AWS_S3_FEATURE_ID_CUSTOM_THROUGHPUT, "AY"},
+    {AWS_S3_FEATURE_ID_CUSTOM_MEMORY_LIMIT, "AZ"},
+    {AWS_S3_FEATURE_ID_ON_EC2, "Aa"},
+    {AWS_S3_FEATURE_ID_FILE_PATH, "Ab"},
+    {AWS_S3_FEATURE_ID_CUSTOM_MEMORY_POOL, "Aj"},
+    {AWS_S3_FEATURE_ID_CLIENT_CREATED_FOR_OP, "Al"}, /* per-part only; not emitted in the cached header */
+};
+
+/* If `token` is an "m/" business-metrics section, set *out_ids to its ID list and return true.
+ * Stray commas are trimmed: merging must not produce an empty metric_id. */
+static bool s_extract_business_metrics_ids(struct aws_byte_cursor token, struct aws_byte_cursor *out_ids) {
+    const struct aws_byte_cursor m_token_prefix = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("m/");
+
+    if (token.len < m_token_prefix.len) {
+        return false;
+    }
+
+    struct aws_byte_cursor prefix = {.ptr = token.ptr, .len = m_token_prefix.len};
+    if (!aws_byte_cursor_eq(&prefix, &m_token_prefix)) {
+        return false;
+    }
+
+    aws_byte_cursor_advance(&token, m_token_prefix.len);
+
+    while (token.len > 0 && token.ptr[0] == ',') {
+        aws_byte_cursor_advance(&token, 1);
+    }
+    while (token.len > 0 && token.ptr[token.len - 1] == ',') {
+        --token.len;
+    }
+
+    *out_ids = token;
+    return true;
+}
+
+void aws_s3_init_user_agent_header_cached(struct aws_s3_meta_request *meta_request) {
+    AWS_PRECONDITION(meta_request);
+
+    struct aws_allocator *allocator = meta_request->allocator;
+    struct aws_http_message *message = meta_request->initial_request_message;
 
     const struct aws_byte_cursor space_delimiter = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL(" ");
     const struct aws_byte_cursor forward_slash = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("/");
+    const struct aws_byte_cursor comma = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL(",");
+    const struct aws_byte_cursor m_prefix = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL(" m/");
     struct aws_byte_cursor platform_cursor = aws_s3_get_current_platform_ec2_intance_type(true /* cached_only */);
     if (!platform_cursor.len) {
         platform_cursor = g_user_agent_header_unknown;
     }
-    const size_t user_agent_length = g_user_agent_header_product_name.len + forward_slash.len +
-                                     g_s3_client_version.len + space_delimiter.len + g_user_agent_header_platform.len +
-                                     forward_slash.len + platform_cursor.len;
 
     struct aws_http_headers *headers = aws_http_message_get_headers(message);
     AWS_ASSERT(headers != NULL);
@@ -398,43 +424,203 @@ void aws_s3_add_user_agent_header(struct aws_allocator *allocator, struct aws_ht
     struct aws_byte_cursor current_user_agent_header;
     AWS_ZERO_STRUCT(current_user_agent_header);
 
-    struct aws_byte_buf user_agent_buffer;
-    AWS_ZERO_STRUCT(user_agent_buffer);
+    struct aws_byte_buf *buf = &meta_request->cached_user_agent;
+    const size_t initial_capacity = 256;
+
+    /* Extract and strip any existing m/ sections from the SDK's User-Agent. */
+    struct aws_byte_buf existing_m_ids;
+    AWS_ZERO_STRUCT(existing_m_ids);
 
     if (aws_http_headers_get(headers, g_user_agent_header_name, &current_user_agent_header) == AWS_OP_SUCCESS) {
-        /* If the header was found, then create a buffer with the total size we'll need, and append the current user
-         * agent header with a trailing space. */
-        aws_byte_buf_init(
-            &user_agent_buffer, allocator, current_user_agent_header.len + space_delimiter.len + user_agent_length);
+        aws_byte_buf_init(buf, allocator, current_user_agent_header.len + space_delimiter.len + initial_capacity);
+        aws_byte_buf_init(&existing_m_ids, allocator, 0);
 
-        aws_byte_buf_append_dynamic(&user_agent_buffer, &current_user_agent_header);
+        struct aws_byte_cursor token;
+        AWS_ZERO_STRUCT(token);
+        bool kept_a_token = false;
 
-        aws_byte_buf_append_dynamic(&user_agent_buffer, &space_delimiter);
+        while (aws_byte_cursor_next_split(&current_user_agent_header, ' ', &token)) {
+            struct aws_byte_cursor token_m_ids;
+            AWS_ZERO_STRUCT(token_m_ids);
 
+            if (s_extract_business_metrics_ids(token, &token_m_ids)) {
+                if (token_m_ids.len > 0) {
+                    if (existing_m_ids.len > 0) {
+                        aws_byte_buf_append_dynamic(&existing_m_ids, &comma);
+                    }
+                    aws_byte_buf_append_dynamic(&existing_m_ids, &token_m_ids);
+                }
+                continue;
+            }
+
+            if (kept_a_token) {
+                aws_byte_buf_append_dynamic(buf, &space_delimiter);
+            }
+            aws_byte_buf_append_dynamic(buf, &token);
+            kept_a_token = true;
+        }
+
+        if (kept_a_token) {
+            aws_byte_buf_append_dynamic(buf, &space_delimiter);
+        }
     } else {
         AWS_ASSERT(aws_last_error() == AWS_ERROR_HTTP_HEADER_NOT_FOUND);
-
-        /* If the header was not found, then create a buffer with just the size of the user agent string that is about
-         * to be appended to the buffer. */
-        aws_byte_buf_init(&user_agent_buffer, allocator, user_agent_length);
+        aws_byte_buf_init(buf, allocator, initial_capacity);
     }
 
-    /* Append the client's user-agent string. */
-    {
-        aws_byte_buf_append_dynamic(&user_agent_buffer, &g_user_agent_header_product_name);
-        aws_byte_buf_append_dynamic(&user_agent_buffer, &forward_slash);
-        aws_byte_buf_append_dynamic(&user_agent_buffer, &g_s3_client_version);
-        aws_byte_buf_append_dynamic(&user_agent_buffer, &space_delimiter);
-        aws_byte_buf_append_dynamic(&user_agent_buffer, &g_user_agent_header_platform);
-        aws_byte_buf_append_dynamic(&user_agent_buffer, &forward_slash);
-        aws_byte_buf_append_dynamic(&user_agent_buffer, &platform_cursor);
+    /* Append CRT product token. */
+    aws_byte_buf_append_dynamic(buf, &g_user_agent_header_product_name);
+    aws_byte_buf_append_dynamic(buf, &forward_slash);
+    aws_byte_buf_append_dynamic(buf, &g_s3_client_version);
+    aws_byte_buf_append_dynamic(buf, &space_delimiter);
+    aws_byte_buf_append_dynamic(buf, &g_user_agent_header_platform);
+    aws_byte_buf_append_dynamic(buf, &forward_slash);
+    aws_byte_buf_append_dynamic(buf, &platform_cursor);
+
+    /* Build the merged m/ section from SDK IDs + operation-level CRT IDs.
+     * Mask out per-part-only IDs so they never land in the cache. */
+    uint32_t feature_ids = meta_request->feature_ids & ~(uint32_t)AWS_S3_FEATURE_ID_CLIENT_CREATED_FOR_OP;
+    bool has_existing_ids = existing_m_ids.len > 0;
+    bool has_crt_ids = feature_ids != 0;
+
+    if (has_existing_ids || has_crt_ids) {
+        aws_byte_buf_append_dynamic(buf, &m_prefix);
+
+        bool need_comma = false;
+
+        if (has_existing_ids) {
+            struct aws_byte_cursor existing_ids_cursor = aws_byte_cursor_from_buf(&existing_m_ids);
+            aws_byte_buf_append_dynamic(buf, &existing_ids_cursor);
+            need_comma = true;
+        }
+
+        for (size_t i = 0; i < AWS_ARRAY_SIZE(s_feature_id_strings); ++i) {
+            if (feature_ids & s_feature_id_strings[i].flag) {
+                if (need_comma) {
+                    aws_byte_buf_append_dynamic(buf, &comma);
+                }
+                struct aws_byte_cursor id_cursor = aws_byte_cursor_from_c_str(s_feature_id_strings[i].id);
+                aws_byte_buf_append_dynamic(buf, &id_cursor);
+                need_comma = true;
+            }
+        }
+
+        meta_request->cached_ua_has_metrics = true;
     }
 
-    /* Apply the updated header. */
-    aws_http_headers_set(headers, g_user_agent_header_name, aws_byte_cursor_from_buf(&user_agent_buffer));
+    aws_byte_buf_clean_up(&existing_m_ids);
+}
 
-    /* Clean up the scratch buffer. */
-    aws_byte_buf_clean_up(&user_agent_buffer);
+void aws_s3_apply_user_agent_header(struct aws_s3_meta_request *meta_request, struct aws_http_message *message) {
+
+    AWS_PRECONDITION(meta_request);
+    AWS_PRECONDITION(message);
+    AWS_PRECONDITION(meta_request->cached_user_agent.len > 0);
+
+    const struct aws_byte_cursor comma = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL(",");
+    const struct aws_byte_cursor m_prefix = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL(" m/");
+
+    struct aws_http_headers *headers = aws_http_message_get_headers(message);
+    AWS_ASSERT(headers != NULL);
+
+    /* Determine per-part feature IDs (flags that vary between part requests). */
+    uint32_t per_part_ids = 0;
+    if (meta_request->first_request_for_new_client) {
+        meta_request->first_request_for_new_client = false;
+        per_part_ids |= AWS_S3_FEATURE_ID_CLIENT_CREATED_FOR_OP;
+    }
+
+    if (per_part_ids == 0) {
+        /* Fast path: stamp the cached header as-is. */
+        aws_http_headers_set(
+            headers, g_user_agent_header_name, aws_byte_cursor_from_buf(&meta_request->cached_user_agent));
+        return;
+    }
+
+    /* Slow path: copy cache and append per-part IDs. */
+    struct aws_byte_buf tmp;
+    aws_byte_buf_init_copy(&tmp, meta_request->allocator, &meta_request->cached_user_agent);
+
+    if (!meta_request->cached_ua_has_metrics) {
+        aws_byte_buf_append_dynamic(&tmp, &m_prefix);
+    } else {
+        aws_byte_buf_append_dynamic(&tmp, &comma);
+    }
+
+    bool need_comma = false;
+    for (size_t i = 0; i < AWS_ARRAY_SIZE(s_feature_id_strings); ++i) {
+        if (per_part_ids & s_feature_id_strings[i].flag) {
+            if (need_comma) {
+                aws_byte_buf_append_dynamic(&tmp, &comma);
+            }
+            struct aws_byte_cursor id_cursor = aws_byte_cursor_from_c_str(s_feature_id_strings[i].id);
+            aws_byte_buf_append_dynamic(&tmp, &id_cursor);
+            need_comma = true;
+        }
+    }
+
+    aws_http_headers_set(headers, g_user_agent_header_name, aws_byte_cursor_from_buf(&tmp));
+    aws_byte_buf_clean_up(&tmp);
+}
+
+/* Append "key=value" to header_value, with "; " before every pair except the first. Skip when value is 0. */
+static void s_append_sdk_request_pair(struct aws_byte_buf *header_value, const char *key, uint32_t value) {
+    if (value == 0) {
+        return;
+    }
+    char pair_str[32];
+    int pair_len = snprintf(pair_str, sizeof(pair_str), "%s%s=%" PRIu32, header_value->len > 0 ? "; " : "", key, value);
+    AWS_ASSERT(pair_len > 0 && (size_t)pair_len < sizeof(pair_str));
+    aws_byte_buf_write(header_value, (const uint8_t *)pair_str, (size_t)pair_len);
+}
+
+int aws_s3_apply_retry_info_headers(struct aws_s3_meta_request *meta_request, struct aws_s3_request *request) {
+    AWS_PRECONDITION(meta_request);
+    AWS_PRECONDITION(meta_request->client);
+    AWS_PRECONDITION(request);
+    AWS_PRECONDITION(request->send_data.message);
+
+    struct aws_http_headers *headers = aws_http_message_get_headers(request->send_data.message);
+    AWS_ASSERT(headers != NULL);
+
+    /* New invocation id on the first attempt only, reused on retries. */
+    if (request->num_times_prepared == 0 && aws_uuid_init(&request->invocation_id)) {
+        AWS_LOGF_ERROR(
+            AWS_LS_S3_META_REQUEST,
+            "id=%p Could not generate 'amz-sdk-invocation-id' for request %p due to error %d (%s).",
+            (void *)meta_request,
+            (void *)request,
+            aws_last_error_or_unknown(),
+            aws_error_str(aws_last_error_or_unknown()));
+        return AWS_OP_ERR;
+    }
+
+    /* CRT owns the attempts, so replace any caller-provided id. */
+    uint8_t id_storage[AWS_UUID_STR_LEN] = {0};
+    struct aws_byte_buf id_buf = aws_byte_buf_from_empty_array(id_storage, sizeof(id_storage));
+    aws_uuid_to_str(&request->invocation_id, &id_buf);
+    aws_http_headers_set(headers, g_amz_sdk_invocation_id_header_name, aws_byte_cursor_from_buf(&id_buf));
+    AWS_LOGF_DEBUG(
+        AWS_LS_S3_META_REQUEST,
+        "id=%p Using 'amz-sdk-invocation-id' " PRInSTR " for request %p attempt %" PRIu32 ".",
+        (void *)meta_request,
+        AWS_BYTE_BUF_PRI(id_buf),
+        (void *)request,
+        request->num_times_prepared + 1);
+
+    struct aws_s3_sdk_request_info info = {
+        .attempt = request->num_times_prepared + 1,
+        .max = meta_request->client->max_attempts,
+    };
+
+    uint8_t header_value_storage[64] = {0};
+    struct aws_byte_buf header_value =
+        aws_byte_buf_from_empty_array(header_value_storage, sizeof(header_value_storage));
+    s_append_sdk_request_pair(&header_value, "attempt", info.attempt);
+    s_append_sdk_request_pair(&header_value, "max", info.max);
+
+    aws_http_headers_set(headers, g_amz_sdk_request_header_name, aws_byte_cursor_from_buf(&header_value));
+    return AWS_OP_SUCCESS;
 }
 
 int aws_s3_parse_content_range_cursor(
@@ -696,6 +882,7 @@ int aws_s3_calculate_optimal_mpu_part_size_and_num_parts(
     uint64_t client_max_part_size,
     size_t *out_part_size,
     uint32_t *out_num_parts) {
+    (void)client_max_part_size;
 
     AWS_FATAL_ASSERT(out_part_size);
     AWS_FATAL_ASSERT(out_num_parts);
@@ -723,16 +910,6 @@ int aws_s3_calculate_optimal_mpu_part_size_and_num_parts(
 
     size_t part_size = (size_t)part_size_uint64;
 
-    if (part_size > client_max_part_size) {
-        AWS_LOGF_ERROR(
-            AWS_LS_S3_META_REQUEST,
-            "Could not create meta request; required part size for request is %" PRIu64
-            ", but current maximum part size is %" PRIu64,
-            (uint64_t)part_size,
-            (uint64_t)client_max_part_size);
-        return aws_raise_error(AWS_ERROR_INVALID_ARGUMENT);
-    }
-
     if (part_size < client_part_size) {
         part_size = client_part_size;
     }
@@ -752,6 +929,43 @@ int aws_s3_calculate_optimal_mpu_part_size_and_num_parts(
     *out_part_size = part_size;
     *out_num_parts = num_parts;
     return AWS_OP_SUCCESS;
+}
+
+bool aws_s3_allow_out_of_order_delivery(
+    bool file_sink,
+    bool callback_sink,
+    enum aws_tribool request_override,
+    enum aws_tribool client_setting,
+    enum aws_tribool env_setting) {
+
+    bool out_of_order;
+    if (file_sink) {
+        out_of_order = true;
+    } else if (callback_sink) {
+        out_of_order = false;
+    } else {
+        /* Either no sink at all (no client, so nothing is ever delivered), or a file sink whose
+         * per-worker descriptors were never allocated -- init skips them when the client or request
+         * ruled out-of-order delivery out. The latter must stay ordered: the parallel path indexes
+         * recv_file_write_fd_slots unconditionally, and the ordered path has its own descriptor. */
+        return false;
+    }
+
+    /* First preference expressed wins, and the environment is asked last. So an operator can change what
+     * a caller who expressed nothing gets, but cannot overrule one who asked -- a setting passed through
+     * the API means the caller's own code is built around that answer. */
+    enum aws_tribool preference = request_override;
+    if (preference == AWS_TRIBOOL_UNSET) {
+        preference = client_setting;
+    }
+    if (preference == AWS_TRIBOOL_UNSET) {
+        preference = env_setting;
+    }
+    if (preference != AWS_TRIBOOL_UNSET) {
+        out_of_order = preference == AWS_TRIBOOL_TRUE;
+    }
+
+    return out_of_order;
 }
 
 int aws_s3_crt_error_code_from_recoverable_server_error_code_string(struct aws_byte_cursor error_code_string) {
@@ -798,20 +1012,12 @@ int aws_s3_check_headers_for_checksum(
     struct aws_s3_meta_request *meta_request,
     const struct aws_http_headers *headers,
     struct aws_s3_checksum **out_checksum,
-    struct aws_byte_buf *out_checksum_buffer,
-    bool meta_request_level) {
+    struct aws_byte_buf *out_checksum_buffer) {
     AWS_PRECONDITION(meta_request);
     AWS_PRECONDITION(out_checksum);
     AWS_PRECONDITION(out_checksum_buffer);
 
     if (!headers || aws_http_headers_count(headers) == 0) {
-        *out_checksum = NULL;
-        return AWS_OP_SUCCESS;
-    }
-    if (meta_request_level && aws_http_headers_has(headers, g_mp_parts_count_header_name)) {
-        /* g_mp_parts_count_header_name indicates it's a object was uploaded as a
-         * multipart upload. So, the checksum should not be applied to the meta request level.
-         * But we we want to check it for the request level. */
         *out_checksum = NULL;
         return AWS_OP_SUCCESS;
     }
@@ -1043,4 +1249,32 @@ int aws_s3_extract_parts_from_etag(struct aws_byte_cursor etag_header_value, uin
         AWS_BYTE_CURSOR_PRI(etag_header_value));
 
     return AWS_OP_SUCCESS;
+}
+
+static const struct aws_byte_cursor s_checksum_prefix = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("x-amz-checksum-");
+
+bool aws_s3_is_checksum_value_header_name(struct aws_byte_cursor header_name) {
+    return aws_byte_cursor_starts_with_ignore_case(&header_name, &s_checksum_prefix) &&
+           !aws_byte_cursor_eq_c_str_ignore_case(&header_name, "x-amz-checksum-type") &&
+           !aws_byte_cursor_eq_c_str_ignore_case(&header_name, "x-amz-checksum-mode") &&
+           !aws_byte_cursor_eq_c_str_ignore_case(&header_name, "x-amz-checksum-algorithm");
+}
+
+void aws_s3_add_user_agent_header(
+    struct aws_allocator *allocator,
+    struct aws_http_message *message,
+    uint32_t feature_ids) {
+
+    AWS_PRECONDITION(allocator);
+    AWS_PRECONDITION(message);
+
+    /* Lightweight shim: build a minimal meta_request-like state on the stack, run init, stamp. */
+    struct aws_s3_meta_request fake = {0};
+    fake.allocator = allocator;
+    fake.initial_request_message = message;
+    fake.feature_ids = feature_ids;
+
+    aws_s3_init_user_agent_header_cached(&fake);
+    aws_s3_apply_user_agent_header(&fake, message);
+    aws_byte_buf_clean_up(&fake.cached_user_agent);
 }

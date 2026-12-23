@@ -18,34 +18,138 @@ The AWS-C-S3 library is an asynchronous AWS S3 client focused on maximizing thro
 
 ### Configuration
 
-#### Memory Limit
+#### Environment Variables
 
-The S3 client uses a buffer pool to manage memory for concurrent transfers. You can control the memory limit in two ways:
+1. **Memory Limit - `AWS_CRT_S3_MEMORY_LIMIT_IN_GIB` and `AWS_CRT_S3_MEMORY_LIMIT_IN_MB`** 
 
-1. **Via Configuration** (Recommended): Set `memory_limit_in_bytes` in `aws_s3_client_config`:
+   The S3 client uses a buffer pool to manage memory for concurrent transfers. 
 
-```c
-   struct aws_s3_client_config config = {
-       .memory_limit_in_bytes = GB_TO_BYTES(4), // 4 GiB limit
-       // ... other configuration
-   };
-   ```
+   Example Usage:
 
-2. **Via Environment Variable**: Set the `AWS_CRT_S3_MEMORY_LIMIT_IN_GIB` environment variable:
-
-```bash
+   ```bash
    export AWS_CRT_S3_MEMORY_LIMIT_IN_GIB=4  # 4 GiB limit
+   # or
+   export AWS_CRT_S3_MEMORY_LIMIT_IN_MB=256 # 256 MiB limit
    ```
 
-**Priority**: The configuration value takes precedence over the environment variable. If `memory_limit_in_bytes` is set to a non-zero value in the config, the environment variable is ignored.
+   **Default Behavior**:
+   When nothing is set, the client sets a default memory limit based on the target throughput.
 
-**Default Behavior**: If neither is set (config is 0 and environment variable is not set), the client sets a default memory limit based on the target throughput.
+   **Notes**:
+   * If both are set `AWS_CRT_S3_MEMORY_LIMIT_IN_MB` is used and `AWS_CRT_S3_MEMORY_LIMIT_IN_GIB` is ignored.
+   * The limit applies per client. If multiple clients created, limit will apply to each separately.
+   * The environment variable value must be a valid positive integer representing gigabytes (GiB) or megabytes (MiB).
+   * The value is converted from GiB or MiB to bytes internally.
+   * Invalid values or overflow conditions will cause client creation to fail with `AWS_ERROR_INVALID_ARGUMENT`.
 
-**Notes**:
-* The limit applies per client. If multiple clients created, limit will apply to each separately.
-* The environment variable value must be a valid positive integer representing gigabytes (GiB).
-* The value is converted from GiB to bytes internally (1 GiB = 1024³ bytes).
-* Invalid values or overflow conditions will cause client creation to fail with `AWS_ERROR_INVALID_ARGUMENT`.
+> [!TIP]
+> You can also control memory limit *in bytes* using client config. The client config takes precedence over the environment variable (memory_limit_in_bytes needs to be set to a non-zero value).
+> ```c
+>    struct aws_s3_client_config config = {
+>        .memory_limit_in_bytes = GB_TO_BYTES(4), // 4 GiB limit
+>        // ... other configuration
+>    };
+> ```
+
+2. **Maximum Parts Pending Read - `AWS_CRT_S3_MAX_PARTS_PENDING_READ`**
+
+   Controls the maximum number of parts that can be pending read from the input stream during an individual multipart upload. Higher values may improve upload throughput for large files by allowing more parts to be read in parallel, only if the disk read speed can benefit from more concurrent reading of parts.
+
+   Example Usage:
+
+   ```bash
+   export AWS_CRT_S3_MAX_PARTS_PENDING_READ=20
+   ```
+
+   **Default Behavior**:
+   If not set, the default value is 5.
+
+   **Notes**:
+   * Only affects multipart uploads. Small files that fit in a single part are not affected.
+   * If there are multiple parallel multipart upload requests, each upload is limited by the value individually (not cumulatively).
+   * Setting this too low may introduce delays between reads, as the meta-request waits for the client to schedule more work.
+   * Setting this too high may cause a single upload to hog work tokens, starving other concurrent uploads.
+   * The value must be a positive integer (1–4294967295). Invalid or zero values are ignored with a warning, and the default is used.
+   * The value is read once on first use and cached for the lifetime of the process.
+   * If the network bandwidth of the device is too low, even a higher value of pending read might not be respected due to having maximum allowed requests in flight.
+
+3. **Ordered Delivery - `AWS_CRT_S3_ORDERED_DELIVERY`**
+
+   Makes a download deliver its body in object order when it has not asked for a delivery order of its own.
+
+   Example Usage:
+
+   ```bash
+   export AWS_CRT_S3_ORDERED_DELIVERY=1
+   ```
+
+   **Default Behavior**:
+   When nothing is set, a download to a file delivers out of object order (each part is written at its own offset as it arrives) and a download through `body_callback` delivers in object order.
+
+   **Notes**:
+   * Any non-empty value turns it on; the value itself is not read.
+   * It changes the default, it does not overrule the caller. A `out_of_order_delivery` set on the meta request wins over one set on the client, and either wins over this variable. Only a download that expressed no preference is affected.
+   * It can only ask for ordered delivery. There is deliberately no way to turn *out-of-order* delivery on from the environment: for a `body_callback` sink that would change what the caller's own code sees, since `range_start` stops advancing contiguously.
+   * Setting it means an interrupted download to a file leaves a valid prefix rather than a file with gaps, at the cost of parts waiting on the part ahead of them.
+   * Read once per client, when the client is created.
+
+4. **Sequential Requests - `AWS_CRT_S3_FORCE_SEQUENTIAL_REQUESTS`**
+
+   Makes every download request its parts in object order instead of spreading them across several far-apart regions of the object at once.
+
+   Example Usage:
+
+   ```bash
+   export AWS_CRT_S3_FORCE_SEQUENTIAL_REQUESTS=1
+   ```
+
+   **Default Behavior**:
+   When nothing is set, a download that delivers out of order also issues its range requests across as many far-apart regions of the object as it has connections, one region per connection. A download that delivers in object order already requests in object order and is unaffected.
+
+   **Notes**:
+   * Any non-empty value turns it on; the value itself is not read.
+   * It only changes what is requested, not how it is delivered. Parts can still be written to the file at their own offsets as they arrive, depending on the delivery order setting.
+   * Setting it makes an interrupted download's file size bound how many of its bytes are valid, and makes resuming cheaper, because there are no gaps for the download to be ahead of.
+   * Read once per client, when the client is created.
+
+5. **File I/O Threads - `AWS_CRT_S3_NUM_FILE_IO_THREADS`**
+
+   Sets the number of threads dedicated to file I/O (reading files for upload, writing files for download). These threads keep blocking disk operations off the client's networking and callback threads.
+
+   Example Usage:
+
+   ```bash
+   export AWS_CRT_S3_NUM_FILE_IO_THREADS=16
+   ```
+
+   **Default Behavior**:
+   When neither the config field nor the environment variable is set, the default is `min(DEFAULT_MAX, N)` where DEFAULT_MAX is currently 8 (see `s_default_max_num_file_io_threads` in `s3_client.c`) and N is the number of event loops in the client bootstrap's event loop group.
+
+   **Notes**:
+   * The `num_file_io_threads` config field takes priority. The environment variable is only consulted when the config field is 0 (the default).
+   * The value must be a positive integer (1–65535). Invalid or zero values are ignored with a warning, and the default is used.
+   * The thread count is also the number of file descriptors a single parallel download can keep open at once (one per write worker), and the number of parts that can be in flight to disk simultaneously.
+   * Raising it past the point where the disk saturates buys nothing and costs threads. Lowering it below the disk's concurrency leaves throughput on the table.
+   * Read once per client, when the client is created.
+
+> [!TIP]
+> You can also control this in code using the client config:
+> ```c
+>    struct aws_s3_client_config config = {
+>        .num_file_io_threads = 16,
+>        // ... other configuration
+>    };
+> ```
+
+6. **Test Bucket - `CRT_S3_TEST_BUCKET_NAME`**
+
+   The S3 bucket name used for running unit tests. See the [test_helper documentation](./tests/test_helper/) for setup instructions.
+
+## Versioning
+
+This library uses a three-part `Major.Minor.Patch` version scheme. See
+[VERSIONING.md](VERSIONING.md) for what each part means and our API/ABI
+stability policy.
 
 ## License
 

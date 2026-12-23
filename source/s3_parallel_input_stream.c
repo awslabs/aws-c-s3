@@ -17,6 +17,11 @@
 
 AWS_STATIC_STRING_FROM_LITERAL(s_readonly_bytes_mode, "rb");
 
+static void s_parallel_stream_vtable_destroy_wrap(void *user_data) {
+    struct aws_parallel_input_stream *stream = user_data;
+    stream->vtable->destroy(stream);
+}
+
 void aws_parallel_input_stream_init_base(
     struct aws_parallel_input_stream *stream,
     struct aws_allocator *alloc,
@@ -28,7 +33,7 @@ void aws_parallel_input_stream_init_base(
     stream->vtable = vtable;
     stream->impl = impl;
     stream->shutdown_future = aws_future_void_new(alloc);
-    aws_ref_count_init(&stream->ref_count, stream, (aws_simple_completion_callback *)vtable->destroy);
+    aws_ref_count_init(&stream->ref_count, stream, s_parallel_stream_vtable_destroy_wrap);
 }
 
 struct aws_parallel_input_stream *aws_parallel_input_stream_acquire(struct aws_parallel_input_stream *stream) {
@@ -120,20 +125,15 @@ static void s_s3_parallel_from_file_read_task(struct aws_task *task, void *arg, 
         /* Try direct IO. */
         if (aws_file_path_read_from_offset_direct_io(
                 impl->file_path, read_task->offset, read_task->length, read_task->dest, &actually_read)) {
-            if (aws_last_error() == AWS_ERROR_UNSUPPORTED_OPERATION) {
-                /* Direct IO not supported, fallback to normal read */
-                /* Log the warning */
-                AWS_LOGF_WARN(
-                    AWS_LS_S3_GENERAL,
-                    "Direct IO not supported, fallback to normal read. File path: %s",
-                    aws_string_c_str(impl->file_path));
-                /* Set direct IO to be false to avoid extra checks. */
-                impl->direct_io_read = false;
-                aws_reset_error();
-            } else {
-                error_code = aws_last_error();
-                goto finish;
-            }
+            /* Direct IO not supported, fallback to normal read */
+            /* Log the warning */
+            AWS_LOGF_WARN(
+                AWS_LS_S3_GENERAL,
+                "Direct IO not supported, fallback to normal read. File path: %s",
+                aws_string_c_str(impl->file_path));
+            /* Set direct IO to be false to avoid extra checks. */
+            impl->direct_io_read = false;
+            aws_reset_error();
         } else {
             /* Succeed. */
             goto finish;

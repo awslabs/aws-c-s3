@@ -19,9 +19,6 @@
 #include <aws/http/connection_manager.h>
 #include <aws/http/proxy.h>
 
-/* TODO automate this value in the future to prevent it from becoming out-of-sync. */
-#define AWS_S3_CLIENT_VERSION "0.1.x"
-
 struct aws_http_connection;
 struct aws_http_connection_manager;
 struct aws_host_resolver;
@@ -230,6 +227,35 @@ struct aws_s3_client {
     /* Event loop group for streaming request bodies back to the user. */
     struct aws_event_loop_group *body_streaming_elg;
 
+    /* Event loop group dedicated to file I/O. Separate from body_streaming_elg because a write to a
+     * slow disk blocks its loop for the duration, and a loop that is busy blocking cannot deliver
+     * bodies, run user callbacks, or prepare requests. Keeping the two apart means disk latency
+     * costs only disk throughput.
+     *
+     * Currently used by the download path only.
+     * TODO: route the upload path's parallel file reads here as well, so
+     * `parallel_input_stream_new_from_file` stops borrowing body_streaming_elg.
+     *
+     * Note: the ordered download path still writes on the meta request's io_event_loop, which comes
+     * from body_streaming_elg. That path is serialized by definition, so it has no use for a pool;
+     * moving it would mean moving all of that meta request's event delivery with it. */
+    struct aws_event_loop_group *file_io_elg;
+
+    /* Round-robin cursor handing out file_io_elg loop indices to parallel file writes. Only
+     * ever incremented; callers take the value modulo the loop count.
+     *
+     * Wrapping is fine. The counter is a size_t, so overflow is modular rather than undefined, and
+     * every value it can hold yields a valid slot index once taken modulo the loop count. Nothing
+     * reads the counter itself, and no caller requires the indices to be monotone or consecutively
+     * distinct, so the only effect of a wrap is that the rotation skips one position when the loop
+     * count does not divide 2^bits evenly. */
+    struct aws_atomic_var next_write_loop_index;
+
+    /* Parts written to their file but not yet completed, across every meta request. Observability
+     * only: nothing throttles on it. Incremented when a body is dispatched to a write worker and
+     * decremented when that write finishes. */
+    struct aws_atomic_var num_pending_writes;
+
     /* Region of the S3 bucket. */
     struct aws_string *region;
 
@@ -290,6 +316,20 @@ struct aws_s3_client {
     /* Retry strategy used for scheduling request retries. */
     struct aws_retry_strategy *retry_strategy;
 
+    /* When true, retries are disabled: requests make a single attempt with no retry token.
+     * Derived at construction from client_config->retry_config.retry_mode == AWS_S3_RETRY_MODE_NONE. */
+    bool disable_retries;
+
+    /* Max attempts sent in amz-sdk-request; 0 = unknown (custom retry strategy), max is omitted. */
+    uint32_t max_attempts;
+
+    /* Bitmask of enum aws_s3_feature_id derived from client_config at construction. Each meta request
+     * copies this and ORs in its own per-request flags (see aws_s3_meta_request_init_base). */
+    uint32_t feature_ids;
+
+    /* Set once the first meta request is created, so CLIENT_CREATED_FOR_OP (Al) is emitted once. */
+    bool first_operation_emitted;
+
     /**
      * Optional.
      * Proxy configuration for http connection.
@@ -333,10 +373,29 @@ struct aws_s3_client {
 
     /* Whether read backpressure (aka flow-control window) is being applied. */
     const bool enable_read_backpressure;
-
     /* The starting size of each meta request's flow-control window, in bytes.
      * Ignored unless `enable_read_backpressure` is true. */
     const size_t initial_read_window;
+
+    /* Whether a download may deliver received parts out of object order. AWS_TRIBOOL_UNSET
+     * means the caller expressed no preference and the client decides, which currently means out of
+     * order to a file and in order to a body callback. */
+    const enum aws_tribool out_of_order_delivery;
+
+    /* The environment's answer to the same question, consulted only when neither the request nor the
+     * client expressed a preference. AWS_TRIBOOL_FALSE when AWS_CRT_S3_ORDERED_DELIVERY is set,
+     * AWS_TRIBOOL_UNSET otherwise.
+     *
+     * Never AWS_TRIBOOL_TRUE. The environment can ask for ordered delivery but cannot turn out-of-order
+     * delivery on, because doing so to a body callback would change what the caller's own sink sees --
+     * `range_start` stops advancing contiguously -- and an operator is not in a position to know whether
+     * that application places parts by offset or appends them. Asking for ordered delivery is safe in
+     * both directions: it is what a caller who says nothing to a body callback already gets. */
+    const enum aws_tribool out_of_order_delivery_env;
+
+    /* Whether every download must request its parts in object order instead of spreading them across
+     * far-apart regions of the object. Set from AWS_CRT_S3_FORCE_SEQUENTIAL_REQUESTS. */
+    const bool force_sequential_requests;
 
     /**
      * Timeout in ms for upload request for request after sending to the response first byte received.
@@ -419,6 +478,10 @@ struct aws_s3_client {
          * shutdown callback has not yet been called.*/
         uint32_t body_streaming_elg_allocated : 1;
 
+        /* Whether or not the file I/O ELG is allocated. Same contract as body_streaming_elg_allocated:
+         * NULL pointer with this still true means the shutdown callback has not fired yet. */
+        uint32_t file_io_elg_allocated : 1;
+
         /* Whether or not a S3 Express provider is active with the client.*/
         uint32_t s3express_provider_active : 1;
 
@@ -453,19 +516,30 @@ struct aws_s3_meta_request_resume_token {
     struct aws_allocator *allocator;
     struct aws_ref_count ref_count;
 
-    enum aws_s3_meta_request_type type;
-
-    /* Note: since pause currently only supports upload, this structure only has
-        upload specific fields. Extending it to support other types is left as
-        exercise for future. */
-    struct aws_string *multipart_upload_id;
+    /* Shared fields (upload and download) */
     size_t part_size;
     size_t total_num_parts;
+
+    enum aws_s3_meta_request_type type;
+
+    /* Upload-specific fields */
+    struct aws_string *multipart_upload_id;
 
     /* Note: this field is used only when s3 tells us that upload id no longer
     exists, and if this indicates that all parts have already been uploaded,
     request is completed instead of failing it.*/
     size_t num_parts_completed;
+
+    /* Download-specific fields */
+    struct aws_string *etag;
+    struct aws_string *version_id;
+    struct aws_string *s3_object_last_modified; /* HTTP-date (RFC 9110 §5.6.7), e.g. "Wed, 09 Oct 2024 22:28:00 GMT" */
+    uint64_t continuous_downloaded_bytes;       /* continues prefix bytes downloaded (no gaps) */
+    uint64_t total_downloaded_bytes;            /* total bytes downloaded (may have gaps with parallel write) */
+    uint64_t object_range_start;
+    uint64_t object_range_end;
+    uint64_t object_size;
+    uint64_t file_last_modified_epoch_ns; /* local file mtime (nanos since epoch) at pause */
 };
 
 void aws_s3_client_notify_connection_finished(
@@ -484,11 +558,6 @@ void aws_s3_set_dns_ttl(size_t ttl);
 
 AWS_S3_API
 uint32_t aws_s3_client_get_max_requests_prepare(struct aws_s3_client *client);
-
-AWS_S3_API
-uint32_t aws_s3_client_get_max_active_connections(
-    struct aws_s3_client *client,
-    struct aws_s3_meta_request *meta_request);
 
 AWS_S3_API
 uint32_t aws_s3_client_get_max_requests_in_flight(struct aws_s3_client *client);

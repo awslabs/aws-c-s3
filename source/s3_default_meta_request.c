@@ -37,6 +37,14 @@ static void s_s3_meta_request_default_request_finished(
     struct aws_s3_request *request,
     int error_code);
 
+/* Default meta requests have no resumable state. Returning NULL means pause is supported,
+ * but resuming must restart the request from the beginning. */
+static struct aws_s3_meta_request_resume_token *s_s3_meta_request_default_build_resume_token_synced(
+    struct aws_s3_meta_request *meta_request) {
+    (void)meta_request;
+    return NULL;
+}
+
 static struct aws_s3_meta_request_vtable s_s3_meta_request_default_vtable = {
     .update = s_s3_meta_request_default_update,
     .send_request_finish = aws_s3_meta_request_send_request_finish_default,
@@ -46,6 +54,7 @@ static struct aws_s3_meta_request_vtable s_s3_meta_request_default_vtable = {
     .finished_request = s_s3_meta_request_default_request_finished,
     .destroy = s_s3_meta_request_default_destroy,
     .finish = aws_s3_meta_request_finish_default,
+    .build_resume_token_synced = s_s3_meta_request_default_build_resume_token_synced,
 };
 
 /* Allocate a new default meta request. */
@@ -108,6 +117,7 @@ struct aws_s3_meta_request *aws_s3_meta_request_default_new(
     }
 
     meta_request_default->content_length = (size_t)content_length;
+    meta_request_default->request_body = options->request_body;
 
     /* If request_type is unknown, look it up from operation name */
     if (request_type != AWS_S3_REQUEST_TYPE_UNKNOWN) {
@@ -244,6 +254,13 @@ static bool s_s3_meta_request_default_update(
         if (!work_remaining) {
             aws_s3_meta_request_set_success_synced(
                 meta_request, meta_request_default->synced_data.cached_response_status);
+            if (meta_request_default->synced_data.did_validate) {
+                /* The sole request's body was compared against the checksum that same response carried, which is
+                 * every byte this meta request delivered. */
+                meta_request->synced_data.finish_result.did_validate = true;
+                meta_request->synced_data.finish_result.validation_algorithm =
+                    meta_request_default->synced_data.validation_algorithm;
+            }
         }
 
         aws_s3_meta_request_unlock_synced_data(meta_request);
@@ -283,7 +300,21 @@ static struct aws_future_void *s_s3_default_prepare_request(struct aws_s3_reques
     request_prep->request = request;
     request_prep->on_complete = aws_future_void_acquire(asyncstep_prepare_request);
 
-    if (meta_request_default->content_length > 0 && request->num_times_prepared == 0) {
+    if (meta_request_default->request_body.len > 0 && request->num_times_prepared == 0) {
+        /* Zero-copy: the caller donated memory holding the entire body. Borrow it directly instead of
+         * allocating a new buffer and copying into it.
+         *
+         * `request->request_body` is a non-owning view over the caller's memory: its allocator is NULL,
+         * so aws_byte_buf clean-up is a no-op and we never free or realloc the caller's memory. The view
+         * persists on the request across any retries. The caller's memory must stay valid until the meta
+         * request is fully torn down.
+         */
+        request->request_body =
+            aws_byte_buf_from_array(meta_request_default->request_body.ptr, meta_request_default->request_body.len);
+
+        /* Body is already in memory; skip the async read and go straight to building the message. */
+        s_s3_default_prepare_request_finish(request_prep, AWS_ERROR_SUCCESS);
+    } else if (meta_request_default->content_length > 0 && request->num_times_prepared == 0) {
         aws_byte_buf_init(&request->request_body, meta_request->allocator, meta_request_default->content_length);
 
         /* Kick off the async read */
@@ -347,7 +378,7 @@ static void s_s3_default_prepare_request_finish(
     struct aws_http_message *message = aws_s3_message_util_copy_http_message_no_body_all_headers(
         meta_request->allocator, meta_request->initial_request_message);
 
-    bool flexible_checksum = meta_request->checksum_config.location != AWS_SCL_NONE;
+    bool flexible_checksum = meta_request->checksum_config.checksum_algorithm != AWS_SCA_NONE;
     if (!flexible_checksum && meta_request->should_compute_content_md5) {
         /* If flexible checksum used, client MUST skip Content-MD5 header computation */
         aws_s3_message_util_add_content_md5_header(meta_request->allocator, &request->request_body, message);
@@ -362,8 +393,17 @@ static void s_s3_default_prepare_request_finish(
         /* Only PUT Object and Upload part support trailing checksum, that needs the special encoding even if the body
          * has 0 length. */
         /* Create checksum context from config if needed */
-        struct aws_s3_upload_request_checksum_context *checksum_context =
-            aws_s3_upload_request_checksum_context_new(meta_request->allocator, &meta_request->checksum_config);
+        struct aws_s3_upload_request_checksum_context *checksum_context = NULL;
+
+        /**
+         * Note: CompleteMPU is unique in the sense that checksum on the object level is the full object checksum for
+         * all parts and not checksum of the body. So avoid any additional checksum handling if default req is
+         * completeMPU.
+         */
+        if (meta_request_default->request_type != AWS_S3_REQUEST_TYPE_COMPLETE_MULTIPART_UPLOAD) {
+            checksum_context = aws_s3_upload_request_checksum_context_new(
+                meta_request->allocator, &meta_request->checksum_config, meta_request->upload_review_callback != NULL);
+        }
 
         aws_s3_message_util_assign_body(
             meta_request->allocator, &request->request_body, NULL, message, checksum_context);
@@ -401,19 +441,13 @@ static void s_s3_meta_request_default_request_finished(
     struct aws_s3_meta_request_default *meta_request_default = meta_request->impl;
     AWS_PRECONDITION(meta_request_default);
 
-    if (error_code == AWS_ERROR_SUCCESS && request->send_data.response_headers != NULL) {
-        if (meta_request->checksum_config.validate_response_checksum) {
-            if (aws_s3_check_headers_for_checksum(
-                    meta_request,
-                    request->send_data.response_headers,
-                    &meta_request->meta_request_level_running_response_sum,
-                    &meta_request->meta_request_level_response_header_checksum,
-                    true) != AWS_OP_SUCCESS) {
-                error_code = aws_last_error_or_unknown();
-            }
-        }
+    /* Nothing to set up for checksum validation here. A default meta request is one HTTP request, so any checksum
+     * the response carries describes exactly the bytes that request returned, which is what the request-level
+     * validation in s3_meta_request.c already compared it against while the body arrived. Its outcome is carried
+     * into the meta request result below. */
 
-        if (error_code == AWS_ERROR_SUCCESS && meta_request->headers_callback != NULL) {
+    if (error_code == AWS_ERROR_SUCCESS && request->send_data.response_headers != NULL) {
+        if (meta_request->headers_callback != NULL) {
             if (meta_request->headers_callback(
                     meta_request,
                     request->send_data.response_headers,
@@ -432,6 +466,8 @@ static void s_s3_meta_request_default_request_finished(
         meta_request_default->synced_data.cached_response_status = request->send_data.response_status;
         meta_request_default->synced_data.request_completed = true;
         meta_request_default->synced_data.request_error_code = error_code;
+        meta_request_default->synced_data.did_validate = request->did_validate;
+        meta_request_default->synced_data.validation_algorithm = request->validation_algorithm;
         bool finishing_metrics = true;
 
         if (error_code == AWS_ERROR_SUCCESS) {
@@ -452,6 +488,27 @@ static void s_s3_meta_request_default_request_finished(
                     event.u.progress.info.content_length = request->send_data.response_body.len;
                 }
                 aws_s3_meta_request_add_event_for_delivery_synced(meta_request, &event);
+            }
+
+            /* Content-Range carries the absolute object offset of the response's first byte, which is
+             * what the body callback's range_start must report and what nothing else on this path
+             * assigns. Shifting the receive-file origin by the same amount keeps the file offset put,
+             * since s_s3_recv_file_offset subtracts the origin back out.
+             *
+             * No parseable Content-Range means the response is not ranged, where 0 is already right, so
+             * clear the error the parse raised instead of leaving it on the thread. */
+            if (request->send_data.response_headers != NULL) {
+                uint64_t response_range_start = 0;
+                if (aws_s3_parse_content_range_response_header(
+                        request->send_data.response_headers, &response_range_start, NULL, NULL) == AWS_OP_SUCCESS) {
+                    request->part_range_start = response_range_start;
+                    meta_request->requested_range_start = response_range_start;
+                } else {
+                    aws_reset_error();
+                }
+                /* Resolved either way: a response with no Content-Range is not ranged, so the origin's
+                 * initial 0 is its answer rather than the absence of one. */
+                meta_request->requested_range_start_resolved = true;
             }
 
             aws_s3_meta_request_stream_response_body_synced(meta_request, request);

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0.
  */
 
+#include "aws/s3/private/s3_auto_ranged_get.h"
 #include "aws/s3/private/s3_checksums.h"
 #include "aws/s3/private/s3_client_impl.h"
 #include "aws/s3/private/s3_default_buffer_pool.h"
@@ -10,12 +11,15 @@
 #include "aws/s3/private/s3_util.h"
 #include "aws/s3/s3_client.h"
 #include "s3_tester.h"
+#include <aws/checksums/crc.h>
 #include <aws/common/byte_buf.h>
 #include <aws/common/clock.h>
 #include <aws/common/common.h>
 #include <aws/common/encoding.h>
 #include <aws/common/environment.h>
+#include <aws/common/file.h>
 #include <aws/common/ref_count.h>
+#include <aws/common/uuid.h>
 #include <aws/http/request_response.h>
 #include <aws/http/status_code.h>
 #include <aws/io/channel_bootstrap.h>
@@ -27,6 +31,61 @@
 #include <aws/testing/aws_test_harness.h>
 #include <aws/testing/stream_tester.h>
 #include <inttypes.h>
+
+/* Forward declaration for checksum validation callback used in O_DIRECT tests */
+void s_s3_test_validate_checksum(
+    struct aws_s3_meta_request *meta_request,
+    const struct aws_s3_meta_request_result *result,
+    void *user_data);
+
+/* The pattern helpers are the oracle for every content check in this file; check them against stream_tester.h. */
+AWS_TEST_CASE(test_s3_tester_pattern_helpers, s_test_s3_tester_pattern_helpers)
+static int s_test_s3_tester_pattern_helpers(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    /* Reference: what the tester's input stream uploads, generated from offset 0. */
+    const size_t reference_len = 3 * 1024 * 1024 + 12345; /* not a multiple of the pattern period */
+    struct aws_byte_buf reference;
+    s_byte_buf_init_autogenned(&reference, allocator, reference_len, AWS_AUTOGEN_LOREM_IPSUM);
+
+    /* Arbitrary offsets and lengths, including across period boundaries and shorter than one period. */
+    const uint64_t offsets[] = {0, 1, 445, 446, 447, 1024 * 1024, 2 * 1024 * 1024 + 777};
+    for (size_t i = 0; i < AWS_ARRAY_SIZE(offsets); ++i) {
+        size_t offset = (size_t)offsets[i];
+        size_t lengths[] = {1, 100, 446, 4096, reference_len - offset};
+        for (size_t j = 0; j < AWS_ARRAY_SIZE(lengths); ++j) {
+            struct aws_byte_buf regenerated;
+            aws_byte_buf_init(&regenerated, allocator, 0);
+            ASSERT_SUCCESS(aws_s3_tester_pattern_append(&regenerated, offset, lengths[j]));
+            ASSERT_UINT_EQUALS(lengths[j], regenerated.len);
+            ASSERT_BIN_ARRAYS_EQUALS(reference.buffer + offset, lengths[j], regenerated.buffer, regenerated.len);
+
+            /* The streaming CRC must match a CRC over the materialized bytes. */
+            uint64_t expected_crc = aws_checksums_crc64nvme_ex(reference.buffer + offset, lengths[j], 0);
+            ASSERT_UINT_EQUALS(expected_crc, aws_s3_tester_pattern_crc64nvme(offset, lengths[j]));
+            aws_byte_buf_clean_up(&regenerated);
+        }
+    }
+
+    /* Aligned parts must differ. */
+    const size_t part = 1024 * 1024;
+    ASSERT_FALSE(memcmp(reference.buffer, reference.buffer + part, part) == 0);
+    ASSERT_UINT_EQUALS(0, aws_s3_tester_pattern_crc64nvme(0, 0));
+
+    aws_byte_buf_clean_up(&reference);
+
+    /* Upload prefix: /upload/<uuid>/... */
+    struct aws_byte_buf path;
+    ASSERT_SUCCESS(aws_s3_tester_upload_file_path_init(allocator, &path, aws_byte_cursor_from_c_str("/x.txt")));
+    struct aws_byte_cursor path_cursor = aws_byte_cursor_from_buf(&path);
+    struct aws_byte_cursor upload_root = aws_byte_cursor_from_c_str("/upload/");
+    ASSERT_TRUE(aws_byte_cursor_starts_with(&path_cursor, &upload_root));
+    ASSERT_UINT_EQUALS(strlen("/upload/") + (AWS_UUID_STR_LEN - 1) + strlen("/x.txt"), path.len);
+    ASSERT_TRUE(aws_byte_cursor_starts_with(&g_put_object_prefix, &g_upload_folder));
+    aws_byte_buf_clean_up(&path);
+
+    return 0;
+}
 
 AWS_TEST_CASE(test_s3_client_create_destroy, s_test_s3_client_create_destroy)
 static int s_test_s3_client_create_destroy(struct aws_allocator *allocator, void *ctx) {
@@ -50,6 +109,65 @@ static int s_test_s3_client_create_destroy(struct aws_allocator *allocator, void
 
     aws_s3_tester_clean_up(&tester);
 
+    return 0;
+}
+
+AWS_TEST_CASE(test_s3_client_bootstrap_default, s_test_s3_client_bootstrap_default)
+static int s_test_s3_client_bootstrap_default(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    struct aws_s3_tester tester;
+    AWS_ZERO_STRUCT(tester);
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    /* Default options: one loop per logical CPU, up to the default limit. */
+    struct aws_client_bootstrap *bootstrap = aws_s3_client_bootstrap_default(allocator, NULL);
+    ASSERT_NOT_NULL(bootstrap);
+    size_t expected = aws_system_info_processor_count();
+    if (expected > AWS_S3_DEFAULT_MAX_EVENT_LOOPS) {
+        expected = AWS_S3_DEFAULT_MAX_EVENT_LOOPS;
+    }
+    ASSERT_UINT_EQUALS(expected, aws_event_loop_group_get_loop_count(bootstrap->event_loop_group));
+    aws_client_bootstrap_release(bootstrap);
+
+    /* A count from the caller is used as given, including a count above the default limit. */
+    struct aws_s3_client_bootstrap_options options = {
+        .event_loop_count = 3,
+        .host_resolver_max_entries = 4,
+        .throughput_target_gbps = 100.0,
+    };
+    bootstrap = aws_s3_client_bootstrap_default(allocator, &options);
+    ASSERT_NOT_NULL(bootstrap);
+    ASSERT_UINT_EQUALS(3, aws_event_loop_group_get_loop_count(bootstrap->event_loop_group));
+    aws_client_bootstrap_release(bootstrap);
+
+    options.event_loop_count = AWS_S3_DEFAULT_MAX_EVENT_LOOPS + 1;
+    bootstrap = aws_s3_client_bootstrap_default(allocator, &options);
+    ASSERT_NOT_NULL(bootstrap);
+    ASSERT_UINT_EQUALS(
+        AWS_S3_DEFAULT_MAX_EVENT_LOOPS + 1, aws_event_loop_group_get_loop_count(bootstrap->event_loop_group));
+    aws_client_bootstrap_release(bootstrap);
+
+    aws_s3_tester_clean_up(&tester);
+    aws_thread_join_all_managed();
+    return 0;
+}
+
+AWS_TEST_CASE(test_s3_client_create_error_with_null_bootstrap, s_test_s3_client_create_error_with_null_bootstrap)
+static int s_test_s3_client_create_error_with_null_bootstrap(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    struct aws_s3_tester tester;
+    AWS_ZERO_STRUCT(tester);
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    struct aws_s3_client_config client_config;
+    AWS_ZERO_STRUCT(client_config);
+
+    ASSERT_NULL(aws_s3_client_new(allocator, &client_config));
+    ASSERT_UINT_EQUALS(AWS_ERROR_INVALID_ARGUMENT, aws_last_error());
+
+    aws_s3_tester_clean_up(&tester);
     return 0;
 }
 
@@ -1321,11 +1439,13 @@ static int s_test_s3_put_object_with_part_remainder(struct aws_allocator *alloca
         .allocator = allocator,
         .client = client,
         .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .checksum_algorithm = AWS_SCA_CRC64NVME,
         .validate_type = AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_SUCCESS,
         .put_options =
             {
                 /* Object size meant to be one megabyte larger than the part size of the client. */
                 .object_size_mb = 6,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
             },
     };
 
@@ -1647,6 +1767,988 @@ static int s_test_s3_get_object_file_path_to_position(struct aws_allocator *allo
     return 0;
 }
 
+AWS_TEST_CASE(test_s3_get_object_file_path_direct_io, s_test_s3_get_object_file_path_direct_io)
+static int s_test_s3_get_object_file_path_direct_io(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    struct aws_s3_tester tester;
+    AWS_ZERO_STRUCT(tester);
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    struct aws_s3_tester_client_options client_options = {
+        .part_size = MB_TO_BYTES(5),
+    };
+
+    struct aws_s3_client *client = NULL;
+    ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
+
+    struct aws_s3_file_io_options fio_opts = {
+        .direct_io = true,
+    };
+
+    struct aws_byte_cursor object_path = aws_byte_cursor_from_c_str("/pre-existing-1MB");
+    struct aws_s3_tester_meta_request_options get_options = {
+        .allocator = allocator,
+        .meta_request_type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+        .validate_type = AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_SUCCESS,
+        .client = client,
+        .fio_opts = &fio_opts,
+        .get_options =
+            {
+                .object_path = object_path,
+                .file_on_disk = true,
+            },
+    };
+
+    ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &get_options, NULL));
+
+    client = aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+    return 0;
+}
+
+AWS_TEST_CASE(
+    test_s3_get_object_file_path_direct_io_content_verify,
+    s_test_s3_get_object_file_path_direct_io_content_verify)
+static int s_test_s3_get_object_file_path_direct_io_content_verify(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    struct aws_s3_tester_client_options client_options = {
+        .part_size = MB_TO_BYTES(5),
+    };
+
+    struct aws_s3_client *client = NULL;
+    ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
+
+    /* Upload with CRC32 checksum */
+    struct aws_byte_buf path_buf;
+    AWS_ZERO_STRUCT(path_buf);
+    ASSERT_SUCCESS(aws_s3_tester_upload_file_path_init(
+        allocator, &path_buf, aws_byte_cursor_from_c_str("/prefix/round_trip/direct_io_verify.txt")));
+    struct aws_byte_cursor object_path = aws_byte_cursor_from_buf(&path_buf);
+
+    struct aws_s3_tester_meta_request_options put_options = {
+        .allocator = allocator,
+        .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .client = client,
+        .checksum_algorithm = AWS_SCA_CRC32,
+        .put_options =
+            {
+                .object_size_mb = 20,
+                .object_path_override = object_path,
+            },
+    };
+    ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &put_options, NULL));
+
+    /* Download with O_DIRECT to a known file path */
+    const char *local_file_path = "aws_s3_direct_io_crc32_verify_test_file";
+    struct aws_string *host_name =
+        aws_s3_tester_build_endpoint_string(allocator, &g_test_bucket_name, &g_test_s3_region);
+    struct aws_byte_cursor host_cursor = aws_byte_cursor_from_string(host_name);
+    struct aws_http_message *message = aws_s3_test_get_object_request_new(allocator, host_cursor, object_path);
+
+    struct aws_s3_checksum_config checksum_config = {
+        .validate_response_checksum = true,
+    };
+    struct aws_s3_file_io_options fio_opts = {
+        .direct_io = true,
+    };
+    struct aws_s3_meta_request_options meta_request_options = {
+        .type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+        .message = message,
+        .recv_filepath = aws_byte_cursor_from_c_str(local_file_path),
+        .checksum_config = &checksum_config,
+        .fio_opts = &fio_opts,
+    };
+
+    struct aws_s3_meta_request_test_results meta_request_test_results;
+    aws_s3_meta_request_test_results_init(&meta_request_test_results, allocator);
+    ASSERT_SUCCESS(aws_s3_tester_bind_meta_request(&tester, &meta_request_options, &meta_request_test_results));
+
+    struct aws_s3_meta_request *meta_request = aws_s3_client_make_meta_request(client, &meta_request_options);
+    ASSERT_NOT_NULL(meta_request);
+
+    aws_s3_tester_wait_for_meta_request_finish(&tester);
+    ASSERT_INT_EQUALS(AWS_ERROR_SUCCESS, meta_request_test_results.finished_error_code);
+    /* S3 response checksum was validated */
+    ASSERT_TRUE(meta_request_test_results.did_validate);
+    ASSERT_INT_EQUALS(AWS_SCA_CRC32, meta_request_test_results.validation_algorithm);
+    /* 20 MiB multipart download with 5 MiB parts: all parts page-aligned.
+     * fallback_count is 0 if O_DIRECT is supported, otherwise 1 from the init-time platform fallback. */
+    size_t expected_fallback_count = aws_file_direct_io_is_supported() ? 0 : 1;
+    ASSERT_UINT_EQUALS(expected_fallback_count, aws_atomic_load_int(&meta_request->recv_file_direct_io_fallback_count));
+
+    aws_s3_meta_request_release(meta_request);
+    aws_s3_tester_wait_for_meta_request_shutdown(&tester);
+
+    /* Read file back from disk and compute CRC32.
+     * The tester uploads content using AWS_AUTOGEN_LOREM_IPSUM pattern. */
+    size_t expected_size = MB_TO_BYTES(20);
+    struct aws_byte_buf expected_buf;
+    s_byte_buf_init_autogenned(&expected_buf, allocator, expected_size, AWS_AUTOGEN_LOREM_IPSUM);
+    uint32_t expected_crc = aws_checksums_crc32(expected_buf.buffer, (int)expected_buf.len, 0);
+
+    FILE *verify_file = aws_fopen(local_file_path, "rb");
+    ASSERT_NOT_NULL(verify_file);
+    struct aws_byte_buf file_buf;
+    aws_byte_buf_init(&file_buf, allocator, expected_size);
+    file_buf.len = fread(file_buf.buffer, 1, expected_size, verify_file);
+    fclose(verify_file);
+
+    ASSERT_UINT_EQUALS(expected_size, file_buf.len);
+    uint32_t actual_crc = aws_checksums_crc32(file_buf.buffer, (int)file_buf.len, 0);
+    ASSERT_UINT_EQUALS(expected_crc, actual_crc);
+
+    /* Cleanup */
+    remove(local_file_path);
+    aws_byte_buf_clean_up(&file_buf);
+    aws_byte_buf_clean_up(&expected_buf);
+    aws_s3_meta_request_test_results_clean_up(&meta_request_test_results);
+    aws_http_message_release(message);
+    aws_string_destroy(host_name);
+    aws_byte_buf_clean_up(&path_buf);
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+    return 0;
+}
+
+AWS_TEST_CASE(
+    test_s3_get_object_range_parallel_write_content_verify,
+    s_test_s3_get_object_range_parallel_write_content_verify)
+static int s_test_s3_get_object_range_parallel_write_content_verify(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    /* Range [100, 100 + 2 MiB) of a 4 MiB object, downloaded in 256 KiB parts. Sized to be the
+     * smallest shape that still exercises what this test is about: 8 parts means the client has
+     * several part requests in flight handing bodies to different writers, which one part would not.
+     *
+     * The unaligned start is deliberate: it makes the object-side range origin non-zero, so every
+     * part's file offset is the result of real arithmetic rather than an identity mapping. */
+    const uint64_t range_start = 100;
+    const size_t range_length = MB_TO_BYTES(2);
+    const uint64_t range_end_inclusive = range_start + range_length - 1;
+    const uint32_t object_size_mb = 4;
+
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    struct aws_s3_tester_client_options client_options = {
+        .part_size = 256 * 1024,
+    };
+    struct aws_s3_client *client = NULL;
+    ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
+    /* Verify what landed on disk, not what came off the wire. The tester uploads the repeating
+     * AWS_AUTOGEN_LOREM_IPSUM pattern, which is a pure function of absolute offset, so the expected
+     * bytes for the range are the same buffer indexed at range_start. */
+    struct aws_byte_buf expected_buf;
+    s_byte_buf_init_autogenned(&expected_buf, allocator, (size_t)range_start + range_length, AWS_AUTOGEN_LOREM_IPSUM);
+
+    /* Upload a fresh 4 MiB object (no fixture has that size). Its content must not be uniform: a checksum over
+     * uniform bytes cannot tell written data from a hole, and a hole in a right-length file is what this test
+     * is about. */
+    struct aws_byte_buf path_buf;
+    AWS_ZERO_STRUCT(path_buf);
+    ASSERT_SUCCESS(aws_s3_tester_upload_file_path_init(
+        allocator, &path_buf, aws_byte_cursor_from_c_str("/prefix/round_trip/range_parallel_write_verify.txt")));
+    struct aws_byte_cursor object_path = aws_byte_cursor_from_buf(&path_buf);
+
+    struct aws_s3_tester_meta_request_options put_options = {
+        .allocator = allocator,
+        .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .client = client,
+        .put_options =
+            {
+                .object_size_mb = object_size_mb,
+                .object_path_override = object_path,
+            },
+    };
+    /* Capture the upload's own result rather than discarding it. This helper waits for the meta
+     * request to finish and shut down, so asserting on its status makes "the object is fully written
+     * before the download starts" something the test checks rather than something it assumes. */
+    struct aws_s3_meta_request_test_results put_results;
+    aws_s3_meta_request_test_results_init(&put_results, allocator);
+    ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &put_options, &put_results));
+    ASSERT_INT_EQUALS(AWS_ERROR_SUCCESS, put_results.finished_error_code);
+    ASSERT_INT_EQUALS(AWS_HTTP_STATUS_CODE_200_OK, put_results.finished_response_status);
+    aws_s3_meta_request_test_results_clean_up(&put_results);
+
+    /* Ranged GET straight to disk. */
+    const char *local_file_path = "aws_s3_range_parallel_write_verify_test_file";
+    remove(local_file_path);
+
+    struct aws_string *host_name =
+        aws_s3_tester_build_endpoint_string(allocator, &g_test_bucket_name, &g_test_s3_region);
+    struct aws_byte_cursor host_cursor = aws_byte_cursor_from_string(host_name);
+    struct aws_http_message *message = aws_s3_test_get_object_request_new(allocator, host_cursor, object_path);
+
+    char range_value[64];
+    snprintf(range_value, sizeof(range_value), "bytes=%" PRIu64 "-%" PRIu64, range_start, range_end_inclusive);
+    struct aws_http_header range_header = {
+        .name = g_range_header_name,
+        .value = aws_byte_cursor_from_c_str(range_value),
+    };
+    ASSERT_SUCCESS(aws_http_message_add_header(message, range_header));
+
+    struct aws_s3_meta_request_options meta_request_options = {
+        .type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+        .message = message,
+        .recv_filepath = aws_byte_cursor_from_c_str(local_file_path),
+        /* Asked for explicitly rather than left UNSET: the request-level setting outranks
+         * AWS_CRT_S3_ORDERED_DELIVERY, so the parallel write path is exercised regardless of what the
+         * environment running the test has set. */
+        .out_of_order_delivery = AWS_TRIBOOL_TRUE,
+    };
+
+    struct aws_s3_meta_request_test_results test_results;
+    aws_s3_meta_request_test_results_init(&test_results, allocator);
+    ASSERT_SUCCESS(aws_s3_tester_bind_meta_request(&tester, &meta_request_options, &test_results));
+
+    struct aws_s3_meta_request *meta_request = aws_s3_client_make_meta_request(client, &meta_request_options);
+    ASSERT_NOT_NULL(meta_request);
+
+    aws_s3_tester_wait_for_meta_request_finish(&tester);
+    ASSERT_INT_EQUALS(AWS_ERROR_SUCCESS, test_results.finished_error_code);
+    ASSERT_INT_EQUALS(AWS_HTTP_STATUS_CODE_206_PARTIAL_CONTENT, test_results.finished_response_status);
+
+    /* Confirm the download actually took the parallel write path. The resolved flag is what the write
+     * dispatch reads to pick between the per-writer descriptors and the single ordered one, so this
+     * rules out the file having been filled sequentially -- which would make the content assertion
+     * below pass for the wrong reason. Read from the captured results rather than the meta request:
+     * the per-writer descriptors and their count are torn down at finish, so the meta request no
+     * longer reports them by the time the wait returns.
+     *
+     * The delivered-byte pair is the writers' own accounting. Equal to each other means the gap-free
+     * prefix reached the grand total, so no part was accounted for beyond a hole; equal to the range
+     * length means that prefix covers everything asked for. */
+    ASSERT_TRUE(test_results.out_of_order_delivery);
+    ASSERT_UINT_EQUALS(range_length, test_results.num_bytes_delivered);
+    ASSERT_UINT_EQUALS(range_length, test_results.num_bytes_delivered_total);
+
+    aws_s3_meta_request_release(meta_request);
+    aws_s3_tester_wait_for_meta_request_shutdown(&tester);
+
+    ASSERT_UINT_EQUALS((size_t)range_start + range_length, expected_buf.len);
+    uint32_t expected_crc = aws_checksums_crc32(expected_buf.buffer + range_start, (int)range_length, 0);
+
+    FILE *verify_file = aws_fopen(local_file_path, "rb");
+    ASSERT_NOT_NULL(verify_file);
+    struct aws_byte_buf file_buf;
+    /* One byte of slack so a file longer than the range shows up as a length mismatch rather than
+     * being silently truncated by the read. */
+    aws_byte_buf_init(&file_buf, allocator, range_length + 1);
+    file_buf.len = fread(file_buf.buffer, 1, range_length + 1, verify_file);
+    fclose(verify_file);
+
+    ASSERT_UINT_EQUALS(range_length, file_buf.len);
+    uint32_t actual_crc = aws_checksums_crc32(file_buf.buffer, (int)file_buf.len, 0);
+    ASSERT_UINT_EQUALS(expected_crc, actual_crc);
+
+    remove(local_file_path);
+    aws_byte_buf_clean_up(&file_buf);
+    /****************************************************************************************/
+    /* Second download of the same object, this time forced through the DEFAULT meta request
+     * implementation instead of the auto-ranged GET one, to check where a ranged body lands on disk
+     * when nothing in the pipeline knows the range's origin.
+     *
+     * The two implementations arrive at the same file offset by different routes. The auto-ranged GET
+     * records the range start as the object offset that maps to the base position and stamps each part
+     * with its absolute object offset, so the subtraction cancels. DEFAULT sets neither term: the
+     * request's range start stays 0 and no origin is ever recorded. A small range at a non-zero,
+     * non-aligned object offset is what separates the two: if the object offset leaked into the file
+     * offset, the file would come back `default_range_start` bytes longer with a hole at the front,
+     * which the exact-length assertion catches. */
+    const uint64_t default_range_start = 800;
+    const size_t default_range_length = 10;
+    const uint64_t default_range_end_inclusive = default_range_start + default_range_length - 1;
+
+    const char *default_local_file_path = "aws_s3_range_default_write_verify_test_file";
+    remove(default_local_file_path);
+
+    struct aws_http_message *default_message = aws_s3_test_get_object_request_new(allocator, host_cursor, object_path);
+
+    char default_range_value[64];
+    snprintf(
+        default_range_value,
+        sizeof(default_range_value),
+        "bytes=%" PRIu64 "-%" PRIu64,
+        default_range_start,
+        default_range_end_inclusive);
+    struct aws_http_header default_range_header = {
+        .name = g_range_header_name,
+        .value = aws_byte_cursor_from_c_str(default_range_value),
+    };
+    ASSERT_SUCCESS(aws_http_message_add_header(default_message, default_range_header));
+
+    struct aws_s3_meta_request_options default_meta_request_options = {
+        .type = AWS_S3_META_REQUEST_TYPE_DEFAULT,
+        .operation_name = aws_byte_cursor_from_c_str("GetObject"),
+        .message = default_message,
+        .recv_filepath = aws_byte_cursor_from_c_str(default_local_file_path),
+    };
+
+    struct aws_s3_meta_request_test_results default_test_results;
+    aws_s3_meta_request_test_results_init(&default_test_results, allocator);
+    ASSERT_SUCCESS(aws_s3_tester_bind_meta_request(&tester, &default_meta_request_options, &default_test_results));
+
+    struct aws_s3_meta_request *default_meta_request =
+        aws_s3_client_make_meta_request(client, &default_meta_request_options);
+    ASSERT_NOT_NULL(default_meta_request);
+
+    aws_s3_tester_wait_for_meta_request_finish(&tester);
+    ASSERT_INT_EQUALS(AWS_ERROR_SUCCESS, default_test_results.finished_error_code);
+    ASSERT_INT_EQUALS(AWS_HTTP_STATUS_CODE_206_PARTIAL_CONTENT, default_test_results.finished_response_status);
+    /* DEFAULT is not the implementation that resolves delivery order, so it stays ordered and writes
+     * through the single descriptor no matter what the request asked for. */
+    ASSERT_FALSE(default_test_results.out_of_order_delivery);
+
+    aws_s3_meta_request_release(default_meta_request);
+    aws_s3_tester_wait_for_meta_request_shutdown(&tester);
+
+    uint32_t default_expected_crc =
+        aws_checksums_crc32(expected_buf.buffer + default_range_start, (int)default_range_length, 0);
+
+    FILE *default_verify_file = aws_fopen(default_local_file_path, "rb");
+    ASSERT_NOT_NULL(default_verify_file);
+    struct aws_byte_buf default_file_buf;
+    aws_byte_buf_init(&default_file_buf, allocator, default_range_length + 1);
+    default_file_buf.len = fread(default_file_buf.buffer, 1, default_range_length + 1, default_verify_file);
+    fclose(default_verify_file);
+
+    /* Exactly the range length: the bytes start at the front of the file, with nothing skipped ahead of
+     * them and nothing written past them. */
+    ASSERT_UINT_EQUALS(default_range_length, default_file_buf.len);
+    uint32_t default_actual_crc = aws_checksums_crc32(default_file_buf.buffer, (int)default_file_buf.len, 0);
+    ASSERT_UINT_EQUALS(default_expected_crc, default_actual_crc);
+
+    remove(default_local_file_path);
+    aws_byte_buf_clean_up(&default_file_buf);
+    aws_s3_meta_request_test_results_clean_up(&default_test_results);
+    aws_http_message_release(default_message);
+
+    aws_byte_buf_clean_up(&expected_buf);
+    aws_s3_meta_request_test_results_clean_up(&test_results);
+    aws_http_message_release(message);
+    aws_string_destroy(host_name);
+    aws_byte_buf_clean_up(&path_buf);
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+    return 0;
+}
+
+/* Runs one ranged GET with a body callback and reports the range_start the callback saw for the first
+ * chunk. The implementation is chosen by `type`: GET_OBJECT reaches the auto-ranged GET, DEFAULT
+ * reaches the default implementation. Everything else about the two requests is identical, so the
+ * range_start each reports is attributable to the implementation and nothing else. */
+static int s_first_body_range_start_for_type(
+    struct aws_allocator *allocator,
+    struct aws_s3_tester *tester,
+    struct aws_s3_client *client,
+    enum aws_s3_meta_request_type type,
+    struct aws_byte_cursor range_header_value,
+    uint64_t expected_range_start,
+    bool validate_every_chunk,
+    uint64_t *out_first_range_start,
+    size_t *out_chunk_count,
+    uint64_t *out_received_body_size) {
+
+    struct aws_string *host_name =
+        aws_s3_tester_build_endpoint_string(allocator, &g_test_bucket_name, &g_test_s3_region);
+    struct aws_http_message *message = aws_s3_test_get_object_request_new(
+        allocator, aws_byte_cursor_from_string(host_name), g_pre_existing_object_10MB);
+
+    struct aws_http_header range_header = {
+        .name = g_range_header_name,
+        .value = range_header_value,
+    };
+    ASSERT_SUCCESS(aws_http_message_add_header(message, range_header));
+
+    struct aws_s3_meta_request_options options = {
+        .type = type,
+        .message = message,
+    };
+    if (type == AWS_S3_META_REQUEST_TYPE_DEFAULT) {
+        options.operation_name = aws_byte_cursor_from_c_str("GetObject");
+    }
+
+    struct aws_s3_meta_request_test_results results;
+    aws_s3_meta_request_test_results_init(&results, allocator);
+    /* Binding a body callback is what makes this a callback-sink download, which is the only sink the
+     * range_start contract is about: a file sink never sees the value. */
+    if (validate_every_chunk) {
+        /* Check every chunk, not just the first, and check it against the range start this test wrote
+         * down rather than the one the implementation derived. */
+        results.validate_body_range_start_base = true;
+        results.body_range_start_base = expected_range_start;
+    }
+    ASSERT_SUCCESS(aws_s3_tester_bind_meta_request(tester, &options, &results));
+
+    struct aws_s3_meta_request *meta_request = aws_s3_client_make_meta_request(client, &options);
+    ASSERT_NOT_NULL(meta_request);
+
+    aws_s3_tester_wait_for_meta_request_finish(tester);
+    ASSERT_INT_EQUALS(AWS_ERROR_SUCCESS, results.finished_error_code);
+    ASSERT_INT_EQUALS(AWS_HTTP_STATUS_CODE_206_PARTIAL_CONTENT, results.finished_response_status);
+    ASSERT_TRUE(results.first_body_range_start_captured);
+
+    *out_first_range_start = results.first_body_range_start;
+    *out_chunk_count = results.body_chunk_count;
+    *out_received_body_size = results.received_body_size;
+
+    aws_s3_meta_request_release(meta_request);
+    aws_s3_tester_wait_for_meta_request_shutdown(tester);
+
+    aws_s3_meta_request_test_results_clean_up(&results);
+    aws_http_message_release(message);
+    aws_string_destroy(host_name);
+    return 0;
+}
+
+/* aws_s3_meta_request_receive_body_callback_fn documents range_start as "the byte index of the object
+ * that this refers to", and says that for a request carrying a range header the first chunk's
+ * range_start matches the range header's range-start. This checks that both download implementations
+ * honour that for the same request.
+ *
+ * The auto-ranged GET does: it records the range start as each part's absolute object offset. The
+ * default implementation does not: it never assigns the request's range start, so the value stays 0
+ * and the callback is handed a cursor relative to the range instead of an offset into the object. */
+AWS_TEST_CASE(test_s3_get_object_range_body_callback_range_start, s_test_s3_get_object_range_body_callback_range_start)
+static int s_test_s3_get_object_range_body_callback_range_start(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    /* An initial range that starts partway into the object at an offset no part boundary lands on, and
+     * spans 1 MiB so that 256 KiB parts break it into several chunks. Both properties matter: a
+     * part-aligned start would let an off-by-a-part mapping still look right, and a range small enough
+     * to fit in one part would only ever exercise the first chunk. */
+    const uint64_t expected_range_start = 1048677;
+    const uint64_t expected_range_length = MB_TO_BYTES(1);
+    struct aws_byte_cursor range_header_value = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("bytes=1048677-2097252");
+
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    struct aws_s3_tester_client_options client_options = {
+        .part_size = 256 * 1024,
+    };
+    struct aws_s3_client *client = NULL;
+    ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
+
+    /* The auto-ranged GET, as a control: it establishes that the harness reads the value correctly and
+     * that the contract is satisfiable for this request. */
+    uint64_t auto_ranged_get_range_start = 0;
+    size_t auto_ranged_get_chunk_count = 0;
+    uint64_t auto_ranged_get_body_size = 0;
+    ASSERT_SUCCESS(s_first_body_range_start_for_type(
+        allocator,
+        &tester,
+        client,
+        AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+        range_header_value,
+        expected_range_start,
+        true /*validate_every_chunk*/,
+        &auto_ranged_get_range_start,
+        &auto_ranged_get_chunk_count,
+        &auto_ranged_get_body_size));
+    ASSERT_UINT_EQUALS(expected_range_start, auto_ranged_get_range_start);
+    /* More than one chunk is what makes the per-chunk validation above mean anything, and the full
+     * range length is what proves the validation covered all of it rather than stopping early. */
+    ASSERT_TRUE(auto_ranged_get_chunk_count > 1);
+    ASSERT_UINT_EQUALS(expected_range_length, auto_ranged_get_body_size);
+
+    /* The same request through the default implementation. */
+    uint64_t default_range_start = 0;
+    size_t default_chunk_count = 0;
+    uint64_t default_body_size = 0;
+    /* Only the first chunk is checked here, so the failure reports the reported offset against the
+     * expected one directly instead of surfacing as a failed meta request from inside the callback. */
+    ASSERT_SUCCESS(s_first_body_range_start_for_type(
+        allocator,
+        &tester,
+        client,
+        AWS_S3_META_REQUEST_TYPE_DEFAULT,
+        range_header_value,
+        expected_range_start,
+        false /*validate_every_chunk*/,
+        &default_range_start,
+        &default_chunk_count,
+        &default_body_size));
+    ASSERT_UINT_EQUALS(expected_range_length, default_body_size);
+    ASSERT_UINT_EQUALS(expected_range_start, default_range_start);
+
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+    return 0;
+}
+
+AWS_TEST_CASE(test_s3_get_object_file_path_direct_io_dev_null, s_test_s3_get_object_file_path_direct_io_dev_null)
+static int s_test_s3_get_object_file_path_direct_io_dev_null(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+#ifndef AWS_OS_LINUX
+    (void)allocator;
+    return AWS_OP_SKIP;
+#else
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    struct aws_s3_tester_client_options client_options = {
+        .part_size = MB_TO_BYTES(5),
+    };
+    struct aws_s3_client *client = NULL;
+    ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
+
+    struct aws_byte_buf path_buf;
+    AWS_ZERO_STRUCT(path_buf);
+    ASSERT_SUCCESS(aws_s3_tester_upload_file_path_init(
+        allocator, &path_buf, aws_byte_cursor_from_c_str("/prefix/round_trip/direct_io_dev_null.txt")));
+    struct aws_byte_cursor object_path = aws_byte_cursor_from_buf(&path_buf);
+
+    struct aws_s3_tester_meta_request_options put_options = {
+        .allocator = allocator,
+        .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .client = client,
+        .checksum_algorithm = AWS_SCA_CRC32,
+        .put_options =
+            {
+                .object_size_mb = 6, // more than 1 part
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
+                .object_path_override = object_path,
+            },
+    };
+    ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &put_options, NULL));
+
+    /* Download to /dev/null with O_DIRECT — open with O_DIRECT fails on /dev/null,
+     * so all writes fall back to buffered I/O. */
+    struct aws_string *host_name =
+        aws_s3_tester_build_endpoint_string(allocator, &g_test_bucket_name, &g_test_s3_region);
+    struct aws_byte_cursor host_cursor = aws_byte_cursor_from_string(host_name);
+    struct aws_http_message *message = aws_s3_test_get_object_request_new(allocator, host_cursor, object_path);
+
+    struct aws_s3_checksum_config checksum_config = {
+        .validate_response_checksum = true,
+    };
+    struct aws_s3_file_io_options fio_opts = {
+        .direct_io = true,
+    };
+    struct aws_s3_meta_request_options meta_request_options = {
+        .type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+        .message = message,
+        .recv_filepath = aws_byte_cursor_from_c_str("/dev/null"),
+        .checksum_config = &checksum_config,
+        .fio_opts = &fio_opts,
+    };
+
+    struct aws_s3_meta_request_test_results meta_request_test_results;
+    aws_s3_meta_request_test_results_init(&meta_request_test_results, allocator);
+    ASSERT_SUCCESS(aws_s3_tester_bind_meta_request(&tester, &meta_request_options, &meta_request_test_results));
+
+    struct aws_s3_meta_request *meta_request = aws_s3_client_make_meta_request(client, &meta_request_options);
+    ASSERT_NOT_NULL(meta_request);
+
+    aws_s3_tester_wait_for_meta_request_finish(&tester);
+    ASSERT_INT_EQUALS(AWS_ERROR_SUCCESS, meta_request_test_results.finished_error_code);
+    ASSERT_TRUE(meta_request_test_results.did_validate);
+    ASSERT_INT_EQUALS(AWS_SCA_CRC32, meta_request_test_results.validation_algorithm);
+    /* /dev/null doesn't support O_DIRECT — verify fallback triggered (1 from init-time open failure) */
+    ASSERT_UINT_EQUALS(1, aws_atomic_load_int(&meta_request->recv_file_direct_io_fallback_count));
+
+    aws_s3_meta_request_release(meta_request);
+    aws_s3_tester_wait_for_meta_request_shutdown(&tester);
+
+    aws_s3_meta_request_test_results_clean_up(&meta_request_test_results);
+    aws_http_message_release(message);
+    aws_string_destroy(host_name);
+    aws_byte_buf_clean_up(&path_buf);
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+    return 0;
+#endif
+}
+
+AWS_TEST_CASE(
+    test_s3_get_object_file_path_direct_io_append_unaligned_fallback,
+    s_test_s3_get_object_file_path_direct_io_append_unaligned_fallback)
+static int s_test_s3_get_object_file_path_direct_io_append_unaligned_fallback(
+    struct aws_allocator *allocator,
+    void *ctx) {
+    (void)ctx;
+
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    struct aws_s3_tester_client_options client_options = {
+        .part_size = MB_TO_BYTES(5),
+    };
+
+    struct aws_s3_client *client = NULL;
+    ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
+
+    struct aws_s3_file_io_options fio_opts = {
+        .direct_io = true,
+    };
+
+    struct aws_byte_cursor object_path = aws_byte_cursor_from_c_str("/pre-existing-1MB");
+    /* Existing file size of 10 bytes is not page-aligned → init-time fallback to buffered I/O.
+     * Download still succeeds via the FILE* fallback path. */
+    struct aws_s3_tester_meta_request_options get_options = {
+        .allocator = allocator,
+        .meta_request_type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+        .validate_type = AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_SUCCESS,
+        .client = client,
+        .fio_opts = &fio_opts,
+        .get_options =
+            {
+                .object_path = object_path,
+                .file_on_disk = true,
+                .recv_file_option = AWS_S3_RECV_FILE_CREATE_OR_APPEND,
+                .pre_exist_file_length = 10,
+            },
+    };
+
+    struct aws_s3_meta_request_test_results meta_request_test_results;
+    aws_s3_meta_request_test_results_init(&meta_request_test_results, allocator);
+    ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &get_options, &meta_request_test_results));
+    /* one fallback occurred at init (unaligned existing file size). */
+    ASSERT_TRUE(meta_request_test_results.recv_file_direct_io_fallback_count == 1);
+
+    aws_s3_meta_request_test_results_clean_up(&meta_request_test_results);
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+    return 0;
+}
+
+AWS_TEST_CASE(
+    test_s3_get_object_file_path_direct_io_write_to_position_unaligned_fallback,
+    s_test_s3_get_object_file_path_direct_io_write_to_position_unaligned_fallback)
+static int s_test_s3_get_object_file_path_direct_io_write_to_position_unaligned_fallback(
+    struct aws_allocator *allocator,
+    void *ctx) {
+    (void)ctx;
+
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    struct aws_s3_tester_client_options client_options = {
+        .part_size = MB_TO_BYTES(5),
+    };
+
+    struct aws_s3_client *client = NULL;
+    ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
+
+    struct aws_s3_file_io_options fio_opts = {
+        .direct_io = true,
+    };
+
+    struct aws_byte_cursor object_path = aws_byte_cursor_from_c_str("/pre-existing-1MB");
+    /* recv_file_position = 100 is not page-aligned → init-time fallback to buffered I/O.
+     * Download still succeeds via the FILE* fallback path. */
+    struct aws_s3_tester_meta_request_options get_options = {
+        .allocator = allocator,
+        .meta_request_type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+        .validate_type = AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_SUCCESS,
+        .client = client,
+        .fio_opts = &fio_opts,
+        .get_options =
+            {
+                .object_path = object_path,
+                .file_on_disk = true,
+                .recv_file_option = AWS_S3_RECV_FILE_WRITE_TO_POSITION,
+                .recv_file_position = 100,
+                .pre_exist_file_length = 200,
+            },
+    };
+
+    struct aws_s3_meta_request_test_results meta_request_test_results;
+    aws_s3_meta_request_test_results_init(&meta_request_test_results, allocator);
+    ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &get_options, &meta_request_test_results));
+    ASSERT_TRUE(meta_request_test_results.recv_file_direct_io_fallback_count == 1);
+
+    aws_s3_meta_request_test_results_clean_up(&meta_request_test_results);
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+    return 0;
+}
+
+/* O_DIRECT with WRITE_TO_POSITION at a page-aligned position should successfully use O_DIRECT.
+ * On Linux: count == 0 (all writes go through O_DIRECT, no fallback). The base_offset is
+ * applied to delivery write_offset. */
+AWS_TEST_CASE(
+    test_s3_get_object_file_path_direct_io_write_to_position_aligned,
+    s_test_s3_get_object_file_path_direct_io_write_to_position_aligned)
+static int s_test_s3_get_object_file_path_direct_io_write_to_position_aligned(
+    struct aws_allocator *allocator,
+    void *ctx) {
+    (void)ctx;
+
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    struct aws_s3_tester_client_options client_options = {
+        .part_size = MB_TO_BYTES(5),
+    };
+
+    struct aws_s3_client *client = NULL;
+    ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
+
+    struct aws_s3_file_io_options fio_opts = {
+        .direct_io = true,
+    };
+
+    /* recv_file_position = 4096 (page-aligned). The 1MB object will be written starting at offset
+     * 4096 in the local file. Pre-existing file size 4096 ensures WRITE_TO_POSITION precondition
+     * is met. */
+    struct aws_s3_tester_meta_request_options get_options = {
+        .allocator = allocator,
+        .meta_request_type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+        .validate_type = AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_SUCCESS,
+        .client = client,
+        .fio_opts = &fio_opts,
+        .get_options =
+            {
+                .object_path = g_pre_existing_object_1MB,
+                .file_on_disk = true,
+                .recv_file_option = AWS_S3_RECV_FILE_WRITE_TO_POSITION,
+                .recv_file_position = 4096,
+                .pre_exist_file_length = 4096,
+            },
+    };
+
+    struct aws_s3_meta_request_test_results meta_request_test_results;
+    aws_s3_meta_request_test_results_init(&meta_request_test_results, allocator);
+    ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &get_options, &meta_request_test_results));
+    ASSERT_INT_EQUALS((int64_t)(4096 + MB_TO_BYTES(1)), meta_request_test_results.received_file_size);
+    /* If O_DIRECT is supported: aligned position + part_size, no fallback needed.
+     * Otherwise: init-time fallback to buffered I/O. */
+    size_t expected_fallback_count = aws_file_direct_io_is_supported() ? 0 : 1;
+    ASSERT_UINT_EQUALS(expected_fallback_count, meta_request_test_results.recv_file_direct_io_fallback_count);
+
+    aws_s3_meta_request_test_results_clean_up(&meta_request_test_results);
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+    return 0;
+}
+
+/* Multi-part download with O_DIRECT: download a 10MB object with 4MB part_size,
+ * exercises the per-part write loop. All parts are page-aligned in this case. */
+AWS_TEST_CASE(test_s3_get_object_file_path_direct_io_multi_part, s_test_s3_get_object_file_path_direct_io_multi_part)
+static int s_test_s3_get_object_file_path_direct_io_multi_part(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    struct aws_s3_tester_client_options client_options = {
+        .part_size = MB_TO_BYTES(4),
+    };
+
+    struct aws_s3_client *client = NULL;
+    ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
+
+    struct aws_s3_file_io_options fio_opts = {
+        .direct_io = true,
+    };
+
+    struct aws_s3_tester_meta_request_options get_options = {
+        .allocator = allocator,
+        .meta_request_type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+        .validate_type = AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_SUCCESS,
+        .client = client,
+        .fio_opts = &fio_opts,
+        .validate_get_response_checksum = true,
+        .expected_validate_checksum_alg = AWS_SCA_CRC32,
+        .finish_callback = s_s3_test_validate_checksum,
+        .get_options =
+            {
+                .object_path = g_pre_existing_object_10MB,
+                .file_on_disk = true,
+            },
+    };
+
+    struct aws_s3_meta_request_test_results meta_request_test_results;
+    aws_s3_meta_request_test_results_init(&meta_request_test_results, allocator);
+    ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &get_options, &meta_request_test_results));
+    ASSERT_INT_EQUALS((int64_t)MB_TO_BYTES(10), meta_request_test_results.received_file_size);
+    /* All parts (4+4+2 MiB) are page-aligned. fallback_count is 0 if O_DIRECT is supported,
+     * otherwise 1 from the init-time platform fallback. */
+    size_t expected_fallback_count = aws_file_direct_io_is_supported() ? 0 : 1;
+    ASSERT_UINT_EQUALS(expected_fallback_count, meta_request_test_results.recv_file_direct_io_fallback_count);
+
+    aws_s3_meta_request_test_results_clean_up(&meta_request_test_results);
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+    return 0;
+}
+
+/* O_DIRECT requires part_size to be page-aligned. With unaligned part_size, init silently
+ * falls back to buffered I/O. Download still succeeds. */
+AWS_TEST_CASE(
+    test_s3_get_object_file_path_direct_io_unaligned_part_size_fallback,
+    s_test_s3_get_object_file_path_direct_io_unaligned_part_size_fallback)
+static int s_test_s3_get_object_file_path_direct_io_unaligned_part_size_fallback(
+    struct aws_allocator *allocator,
+    void *ctx) {
+    (void)ctx;
+
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    /* part_size = 5 MB - 1 byte, not page-aligned */
+    struct aws_s3_tester_client_options client_options = {
+        .part_size = MB_TO_BYTES(5) - 1,
+    };
+
+    struct aws_s3_client *client = NULL;
+    ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
+
+    struct aws_s3_file_io_options fio_opts = {
+        .direct_io = true,
+    };
+
+    struct aws_s3_tester_meta_request_options get_options = {
+        .allocator = allocator,
+        .meta_request_type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+        .validate_type = AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_SUCCESS,
+        .client = client,
+        .fio_opts = &fio_opts,
+        .get_options =
+            {
+                .object_path = g_pre_existing_object_1MB,
+                .file_on_disk = true,
+            },
+    };
+
+    struct aws_s3_meta_request_test_results meta_request_test_results;
+    aws_s3_meta_request_test_results_init(&meta_request_test_results, allocator);
+    ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &get_options, &meta_request_test_results));
+    /* Init-time fallback because part_size is not page-aligned */
+    ASSERT_TRUE(meta_request_test_results.recv_file_direct_io_fallback_count == 1);
+
+    aws_s3_meta_request_test_results_clean_up(&meta_request_test_results);
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+    return 0;
+}
+
+/* Round-trip with byte-precise object size (10MiB - 1 byte). Multi-part download with O_DIRECT.
+ * Verifies the unaligned last-part fallback path: all but the last part go through O_DIRECT,
+ * the last part has unaligned length and falls back to buffered fwrite. Read back from disk
+ * and compare CRC32 to confirm all bytes are correct. */
+AWS_TEST_CASE(
+    test_s3_get_object_file_path_direct_io_unaligned_last_part,
+    s_test_s3_get_object_file_path_direct_io_unaligned_last_part)
+static int s_test_s3_get_object_file_path_direct_io_unaligned_last_part(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    /* 4 MB part_size: 10 MiB - 1 = 9 parts of 4 MiB + 1 last part of (10 MiB - 1 - 8 MiB) bytes.
+     * Wait: 10 MiB = 10485760, 4 MiB = 4194304. 10485760 - 1 = 10485759.
+     * 10485759 / 4194304 = 2 full parts (2 * 4194304 = 8388608), remainder = 2097151 bytes.
+     * Last part = 2097151 = 2 MiB - 1 byte (NOT page-aligned).  */
+    struct aws_s3_tester_client_options client_options = {
+        .part_size = MB_TO_BYTES(4),
+    };
+
+    struct aws_s3_client *client = NULL;
+    ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
+
+    /* Upload 10 MiB - 1 byte */
+    size_t object_size = MB_TO_BYTES(10) - 1;
+    struct aws_byte_buf upload_buf;
+    aws_s3_create_test_buffer(allocator, object_size, &upload_buf);
+    struct aws_byte_cursor upload_cursor = aws_byte_cursor_from_buf(&upload_buf);
+    struct aws_input_stream *upload_stream = aws_input_stream_new_from_cursor(allocator, &upload_cursor);
+
+    struct aws_byte_buf path_buf;
+    AWS_ZERO_STRUCT(path_buf);
+    ASSERT_SUCCESS(aws_s3_tester_upload_file_path_init(
+        allocator, &path_buf, aws_byte_cursor_from_c_str("/prefix/round_trip/direct_io_unaligned_last.bin")));
+    struct aws_byte_cursor object_path = aws_byte_cursor_from_buf(&path_buf);
+
+    struct aws_string *host_name =
+        aws_s3_tester_build_endpoint_string(allocator, &g_test_bucket_name, &g_test_s3_region);
+    struct aws_byte_cursor host_cursor = aws_byte_cursor_from_string(host_name);
+
+    /* Use the lower-level API to upload the byte-precise body */
+    struct aws_http_message *put_message = aws_s3_test_put_object_request_new(
+        allocator, &host_cursor, object_path, g_test_body_content_type, upload_stream, 0);
+
+    struct aws_s3_meta_request_options put_options = {
+        .type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .message = put_message,
+    };
+
+    struct aws_s3_meta_request_test_results put_results;
+    aws_s3_meta_request_test_results_init(&put_results, allocator);
+    ASSERT_SUCCESS(aws_s3_tester_bind_meta_request(&tester, &put_options, &put_results));
+
+    struct aws_s3_meta_request *put_request = aws_s3_client_make_meta_request(client, &put_options);
+    ASSERT_NOT_NULL(put_request);
+    aws_s3_tester_wait_for_meta_request_finish(&tester);
+    ASSERT_INT_EQUALS(AWS_ERROR_SUCCESS, put_results.finished_error_code);
+    aws_s3_meta_request_release(put_request);
+    aws_s3_tester_wait_for_meta_request_shutdown(&tester);
+    aws_http_message_release(put_message);
+    aws_s3_meta_request_test_results_clean_up(&put_results);
+
+    /* Download with O_DIRECT to a known path */
+    const char *local_file_path = "aws_s3_direct_io_unaligned_last_test_file";
+    struct aws_http_message *get_message = aws_s3_test_get_object_request_new(allocator, host_cursor, object_path);
+
+    struct aws_s3_file_io_options fio_opts = {
+        .direct_io = true,
+    };
+    struct aws_s3_meta_request_options get_options = {
+        .type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+        .message = get_message,
+        .recv_filepath = aws_byte_cursor_from_c_str(local_file_path),
+        .fio_opts = &fio_opts,
+    };
+
+    struct aws_s3_meta_request_test_results get_results;
+    aws_s3_meta_request_test_results_init(&get_results, allocator);
+    ASSERT_SUCCESS(aws_s3_tester_bind_meta_request(&tester, &get_options, &get_results));
+
+    struct aws_s3_meta_request *get_request = aws_s3_client_make_meta_request(client, &get_options);
+    ASSERT_NOT_NULL(get_request);
+    aws_s3_tester_wait_for_meta_request_finish(&tester);
+    ASSERT_INT_EQUALS(AWS_ERROR_SUCCESS, get_results.finished_error_code);
+    /* On Linux: 2 aligned parts go through O_DIRECT, 1 unaligned last part falls back. count == 1.
+     * On non-Linux: first write triggers UNSUPPORTED_OPERATION fallback, count == 1. */
+    ASSERT_UINT_EQUALS(1, aws_atomic_load_int(&get_request->recv_file_direct_io_fallback_count));
+    aws_s3_meta_request_release(get_request);
+    aws_s3_tester_wait_for_meta_request_shutdown(&tester);
+
+    /* Read back from disk and verify CRC32 matches the upload */
+    uint32_t expected_crc = aws_checksums_crc32(upload_buf.buffer, (int)upload_buf.len, 0);
+
+    FILE *verify_file = aws_fopen(local_file_path, "rb");
+    ASSERT_NOT_NULL(verify_file);
+    struct aws_byte_buf file_buf;
+    aws_byte_buf_init(&file_buf, allocator, object_size);
+    file_buf.len = fread(file_buf.buffer, 1, object_size, verify_file);
+    fclose(verify_file);
+
+    ASSERT_UINT_EQUALS(object_size, file_buf.len);
+    uint32_t actual_crc = aws_checksums_crc32(file_buf.buffer, (int)file_buf.len, 0);
+    ASSERT_UINT_EQUALS(expected_crc, actual_crc);
+
+    /* Cleanup */
+    remove(local_file_path);
+    aws_byte_buf_clean_up(&file_buf);
+    aws_s3_meta_request_test_results_clean_up(&get_results);
+    aws_http_message_release(get_message);
+    aws_string_destroy(host_name);
+    aws_input_stream_release(upload_stream);
+    aws_byte_buf_clean_up(&upload_buf);
+    aws_byte_buf_clean_up(&path_buf);
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+    return 0;
+}
+
 AWS_TEST_CASE(test_s3_get_object_empty_object, s_test_s3_get_object_empty_default)
 static int s_test_s3_get_object_empty_default(struct aws_allocator *allocator, void *ctx) {
     (void)ctx;
@@ -1679,7 +2781,10 @@ static int s_test_s3_get_object_looks_like_async_error_xml(struct aws_allocator 
     (void)ctx;
 
     return s_test_s3_get_object_helper(
-        allocator, AWS_S3_TLS_ENABLED, 0 /*extra_meta_request_flag*/, g_pre_existing_object_async_error_xml);
+        allocator,
+        AWS_S3_TLS_ENABLED,
+        AWS_S3_TESTER_SEND_META_REQUEST_SKIP_PATTERN_VERIFY /* the fixture is XML, not the tester pattern */,
+        g_pre_existing_object_async_error_xml);
 }
 
 /* Same as above, but send the "GetObject" via AWS_S3_META_REQUEST_TYPE_DEFAULT
@@ -1705,6 +2810,8 @@ static int s_test_s3_default_get_object_looks_like_async_error_xml(struct aws_al
         .get_options =
             {
                 .object_path = g_pre_existing_object_async_error_xml,
+                /* The fixture is XML, not the tester pattern. */
+                .skip_pattern_verify = true,
             },
     };
     ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(NULL, &options, NULL));
@@ -1851,6 +2958,8 @@ static int s_test_s3_get_object_backpressure_helper(
 
     struct aws_s3_meta_request_test_results meta_request_test_results;
     aws_s3_meta_request_test_results_init(&meta_request_test_results, allocator);
+    /* Backpressure changes when bodies arrive, not what is in them. */
+    meta_request_test_results.verify_body_against_pattern = true;
 
     ASSERT_SUCCESS(aws_s3_tester_bind_meta_request(&tester, &options, &meta_request_test_results));
 
@@ -1869,6 +2978,9 @@ static int s_test_s3_get_object_backpressure_helper(
     aws_s3_tester_unlock_synced_data(&tester);
 
     ASSERT_SUCCESS(aws_s3_tester_validate_get_object_results(&meta_request_test_results, 0));
+    if (!file_on_disk) {
+        ASSERT_SUCCESS(aws_s3_tester_verify_body_against_pattern(&meta_request_test_results));
+    }
 
     /* Regression test:
      * Ensure that it's safe to call increment-window even after the meta-request has finished */
@@ -2059,10 +3171,12 @@ static int s_test_s3_get_object_part(struct aws_allocator *allocator, void *ctx)
     struct aws_s3_tester_meta_request_options put_options = {
         .allocator = allocator,
         .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .checksum_algorithm = AWS_SCA_CRC64NVME,
         .client = client,
         .put_options =
             {
                 .object_size_mb = 10,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
                 .object_path_override = object_path,
             },
     };
@@ -2102,7 +3216,7 @@ static int s_test_s3_get_object_part(struct aws_allocator *allocator, void *ctx)
 static int s_test_s3_put_object_helper(
     struct aws_allocator *allocator,
     enum aws_s3_client_tls_usage tls_usage,
-    uint32_t extra_meta_request_flag) {
+    bool acl_public_read) {
     struct aws_s3_tester tester;
     AWS_ZERO_STRUCT(tester);
     ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
@@ -2145,8 +3259,19 @@ static int s_test_s3_put_object_helper(
 
     struct aws_s3_client *client = aws_s3_client_new(allocator, &client_config);
 
-    ASSERT_SUCCESS(aws_s3_tester_send_put_object_meta_request(
-        &tester, client, 10, AWS_S3_TESTER_SEND_META_REQUEST_EXPECT_SUCCESS | extra_meta_request_flag, NULL));
+    struct aws_s3_tester_meta_request_options put_options = {
+        .allocator = allocator,
+        .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .checksum_algorithm = AWS_SCA_CRC64NVME,
+        .client = client,
+        .put_options =
+            {
+                .object_size_mb = 10,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
+                .acl_public_read = acl_public_read,
+            },
+    };
+    ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &put_options, NULL));
 
     aws_string_destroy(endpoint);
 
@@ -2167,7 +3292,7 @@ AWS_TEST_CASE(test_s3_put_object_tls_disabled, s_test_s3_put_object_tls_disabled
 static int s_test_s3_put_object_tls_disabled(struct aws_allocator *allocator, void *ctx) {
     (void)ctx;
 
-    ASSERT_SUCCESS(s_test_s3_put_object_helper(allocator, AWS_S3_TLS_DISABLED, 0));
+    ASSERT_SUCCESS(s_test_s3_put_object_helper(allocator, AWS_S3_TLS_DISABLED, false));
 
     return 0;
 }
@@ -2176,7 +3301,7 @@ AWS_TEST_CASE(test_s3_put_object_tls_enabled, s_test_s3_put_object_tls_enabled)
 static int s_test_s3_put_object_tls_enabled(struct aws_allocator *allocator, void *ctx) {
     (void)ctx;
 
-    ASSERT_SUCCESS(s_test_s3_put_object_helper(allocator, AWS_S3_TLS_ENABLED, 0));
+    ASSERT_SUCCESS(s_test_s3_put_object_helper(allocator, AWS_S3_TLS_ENABLED, false));
 
     return 0;
 }
@@ -2185,7 +3310,7 @@ AWS_TEST_CASE(test_s3_put_object_tls_default, s_test_s3_put_object_tls_default)
 static int s_test_s3_put_object_tls_default(struct aws_allocator *allocator, void *ctx) {
     (void)ctx;
 
-    ASSERT_SUCCESS(s_test_s3_put_object_helper(allocator, AWS_S3_TLS_DEFAULT, 0));
+    ASSERT_SUCCESS(s_test_s3_put_object_helper(allocator, AWS_S3_TLS_DEFAULT, false));
 
     return 0;
 }
@@ -2194,7 +3319,7 @@ AWS_TEST_CASE(test_s3_multipart_put_object_with_acl, s_test_s3_multipart_put_obj
 static int s_test_s3_multipart_put_object_with_acl(struct aws_allocator *allocator, void *ctx) {
     (void)ctx;
 
-    ASSERT_SUCCESS(s_test_s3_put_object_helper(allocator, AWS_S3_TLS_DEFAULT, AWS_S3_TESTER_SEND_META_REQUEST_PUT_ACL));
+    ASSERT_SUCCESS(s_test_s3_put_object_helper(allocator, AWS_S3_TLS_DEFAULT, true));
 
     return 0;
 }
@@ -2264,8 +3389,15 @@ static int s_test_s3_put_object_multiple_helper(
             messages[i] = aws_s3_test_put_object_request_new(
                 allocator, &host_cur, test_object_path, g_test_body_content_type, input_streams[i], 0);
         }
+        /* Full-object checksum over a second stream; the upload stream may already be consumed into a file. */
+        struct aws_input_stream *checksum_stream = aws_input_stream_new_from_cursor(allocator, &test_body_cursor);
+        struct aws_s3_checksum_config checksum_config;
+        ASSERT_SUCCESS(aws_s3_tester_set_full_object_checksum(
+            allocator, messages[i], checksum_stream, AWS_SCA_CRC64NVME, &checksum_config));
+        aws_input_stream_release(checksum_stream);
         options.message = messages[i];
         options.fio_opts = &fio_opts;
+        options.checksum_config = &checksum_config;
         ASSERT_SUCCESS(aws_s3_tester_bind_meta_request(&tester, &options, &meta_request_test_results[i]));
 
         /* Trigger accelerating of our Put Object request. */
@@ -2465,10 +3597,12 @@ static int s_test_s3_put_object_less_than_part_size(struct aws_allocator *alloca
     struct aws_s3_tester_meta_request_options put_options = {
         .allocator = allocator,
         .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .checksum_algorithm = AWS_SCA_CRC64NVME,
         .client = client,
         .put_options =
             {
                 .object_size_mb = 1,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
             },
     };
 
@@ -2502,10 +3636,12 @@ static int s_test_s3_put_object_buffer_pool_trim(struct aws_allocator *allocator
     struct aws_s3_tester_meta_request_options put_options = {
         .allocator = allocator,
         .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .checksum_algorithm = AWS_SCA_CRC64NVME,
         .client = client,
         .put_options =
             {
                 .object_size_mb = 32,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
             },
     };
 
@@ -2704,10 +3840,12 @@ static int s_test_s3_put_object_multipart_threshold(struct aws_allocator *alloca
     struct aws_s3_tester_meta_request_options put_options = {
         .allocator = allocator,
         .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .checksum_algorithm = AWS_SCA_CRC64NVME,
         .client = client,
         .put_options =
             {
                 .object_size_mb = 5,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
             },
     };
     struct aws_s3_meta_request_test_results meta_request_test_results;
@@ -2765,10 +3903,12 @@ static int s_test_s3_put_object_multipart_threshold_less_than_part_size(struct a
     struct aws_s3_tester_meta_request_options put_options = {
         .allocator = allocator,
         .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .checksum_algorithm = AWS_SCA_CRC64NVME,
         .client = client,
         .put_options =
             {
                 .object_size_mb = 6,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
             },
     };
     struct aws_s3_meta_request_test_results meta_request_test_results;
@@ -3060,9 +4200,11 @@ static int s_test_s3_put_object_small_reads(struct aws_allocator *allocator, voi
     struct aws_s3_tester_meta_request_options put_options = {
         .allocator = allocator,
         .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .checksum_algorithm = AWS_SCA_CRC64NVME,
         .put_options =
             {
                 .object_size_mb = 10,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
                 .max_bytes_per_read = KB_TO_BYTES(1001), /* something that doesn't evenly divide into 8MB parts */
             },
     };
@@ -3308,11 +4450,13 @@ static int s_test_s3_put_object_sse_kms(struct aws_allocator *allocator, void *c
     struct aws_s3_tester_meta_request_options put_options = {
         .allocator = allocator,
         .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .checksum_algorithm = AWS_SCA_CRC64NVME,
         .client = client,
         .sse_type = AWS_S3_TESTER_SSE_KMS,
         .put_options =
             {
                 .object_size_mb = 10,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
             },
     };
 
@@ -3346,11 +4490,13 @@ static int s_test_s3_put_object_sse_kms_multipart(struct aws_allocator *allocato
     struct aws_s3_tester_meta_request_options put_options = {
         .allocator = allocator,
         .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .checksum_algorithm = AWS_SCA_CRC64NVME,
         .client = client,
         .sse_type = AWS_S3_TESTER_SSE_KMS,
         .put_options =
             {
                 .object_size_mb = 10,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
             },
     };
 
@@ -3384,11 +4530,13 @@ static int s_test_s3_put_object_sse_aes256(struct aws_allocator *allocator, void
     struct aws_s3_tester_meta_request_options put_options = {
         .allocator = allocator,
         .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .checksum_algorithm = AWS_SCA_CRC64NVME,
         .client = client,
         .sse_type = AWS_S3_TESTER_SSE_AES256,
         .put_options =
             {
                 .object_size_mb = 10,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
             },
     };
 
@@ -3422,11 +4570,13 @@ static int s_test_s3_put_object_sse_aes256_multipart(struct aws_allocator *alloc
     struct aws_s3_tester_meta_request_options put_options = {
         .allocator = allocator,
         .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .checksum_algorithm = AWS_SCA_CRC64NVME,
         .client = client,
         .sse_type = AWS_S3_TESTER_SSE_AES256,
         .put_options =
             {
                 .object_size_mb = 10,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
             },
     };
 
@@ -3469,11 +4619,13 @@ static int s_test_s3_put_object_sse_c_aes256_multipart(struct aws_allocator *all
     struct aws_s3_tester_meta_request_options put_options = {
         .allocator = allocator,
         .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .checksum_algorithm = AWS_SCA_CRC64NVME,
         .client = client,
         .sse_type = AWS_S3_TESTER_SSE_C_AES256,
         .put_options =
             {
                 .object_size_mb = 10,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
                 .object_path_override = object_path,
             },
     };
@@ -3560,6 +4712,10 @@ void s_failing_pool_destroy(struct aws_s3_buffer_pool *buffer_pool_wrapper) {
     aws_mem_release((struct aws_allocator *)buffer_pool_wrapper->impl, buffer_pool_wrapper);
 }
 
+static void s_failing_pool_destroy_wrap(void *user_data) {
+    s_failing_pool_destroy(user_data);
+}
+
 struct aws_s3_buffer_pool *s_always_error_buffer_pool_fn(
     struct aws_allocator *allocator,
     struct aws_s3_buffer_pool_config config,
@@ -3569,7 +4725,7 @@ struct aws_s3_buffer_pool *s_always_error_buffer_pool_fn(
     struct aws_s3_buffer_pool *pool = aws_mem_calloc(allocator, 1, sizeof(struct aws_s3_buffer_pool));
     pool->impl = allocator;
     pool->vtable = &s_failing_pool_vtable;
-    aws_ref_count_init(&pool->ref_count, pool, (aws_simple_completion_callback *)s_failing_pool_destroy);
+    aws_ref_count_init(&pool->ref_count, pool, s_failing_pool_destroy_wrap);
 
     return pool;
 }
@@ -3651,7 +4807,21 @@ static int s_test_s3_put_object_content_md5_helper(
 
     ASSERT_TRUE(client != NULL);
 
-    ASSERT_SUCCESS(aws_s3_tester_send_put_object_meta_request(&tester, client, 10, flags, NULL));
+    struct aws_s3_tester_meta_request_options put_options = {
+        .allocator = allocator,
+        .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .client = client,
+        .validate_type = (flags & AWS_S3_TESTER_SEND_META_REQUEST_EXPECT_SUCCESS)
+                             ? AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_SUCCESS
+                             : AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_FAILURE,
+        .put_options =
+            {
+                .object_size_mb = 10,
+                .valid_md5 = (flags & AWS_S3_TESTER_SEND_META_REQUEST_WITH_CORRECT_CONTENT_MD5) != 0,
+                .invalid_md5 = (flags & AWS_S3_TESTER_SEND_META_REQUEST_WITH_INCORRECT_CONTENT_MD5) != 0,
+            },
+    };
+    ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &put_options, NULL));
 
     client = aws_s3_client_release(client);
 
@@ -4012,9 +5182,11 @@ static int s_test_s3_put_object_double_slashes(struct aws_allocator *allocator, 
     struct aws_s3_tester_meta_request_options options = {
         .allocator = allocator,
         .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .checksum_algorithm = AWS_SCA_CRC64NVME,
         .put_options =
             {
                 .object_size_mb = 1,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
                 .object_path_override = object_path,
             },
     };
@@ -4053,10 +5225,12 @@ static int s_test_s3_round_trip(struct aws_allocator *allocator, void *ctx) {
         .allocator = allocator,
         .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
         .client = client,
+        .checksum_algorithm = AWS_SCA_CRC64NVME,
         .put_options =
             {
                 .object_size_mb = 1,
                 .object_path_override = object_path,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
             },
     };
 
@@ -4110,10 +5284,12 @@ static int s_test_s3_round_trip_default_get(struct aws_allocator *allocator, voi
         .allocator = allocator,
         .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
         .client = client,
+        .checksum_algorithm = AWS_SCA_CRC64NVME,
         .put_options =
             {
                 .object_size_mb = 1,
                 .object_path_override = object_path,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
             },
     };
 
@@ -4244,8 +5420,10 @@ static int s_test_s3_round_trip_default_get_fc_helper(
                     .object_path_override = object_path,
                 },
         };
-        if (algorithm != AWS_SCA_SHA1 && algorithm != AWS_SCA_SHA256) {
-            /* Full object checksums doesn't support SHA. */
+        /* Single PutObject: any algorithm works as a full-object checksum. Multipart: S3 combines the part
+         * checksums, so only combinable CRCs qualify. */
+        bool is_multipart = MB_TO_BYTES((uint64_t)object_size_mb) > client_options.part_size;
+        if (!is_multipart || aws_checksum_algorithm_is_combinable(algorithm)) {
             put_options.put_options.full_object_checksum = full_object_checksum;
         }
 
@@ -4369,6 +5547,146 @@ static int s_test_s3_round_trip_multipart_get_fc(struct aws_allocator *allocator
 AWS_TEST_CASE(test_s3_round_trip_multipart_get_fc_header, s_test_s3_round_trip_multipart_get_fc_header)
 static int s_test_s3_round_trip_multipart_get_fc_header(struct aws_allocator *allocator, void *ctx) {
     return s_test_s3_round_trip_multipart_get_fc_helper(allocator, ctx, true);
+}
+
+/* Uploads an object that S3 stores a whole-object checksum for, then downloads it split into many parts, for
+ * every algorithm in the priority list.
+ *
+ * Two part sizes, because the upload and download have to be split differently. The upload needs S3 to end
+ * up holding a whole-object checksum rather than a composite one, while the download needs to be split into
+ * parts for those parts to be recombined into that checksum. A per-meta-request part size gives each one
+ * what it needs from a single client, and on a PUT it doubles as the multipart threshold.
+ *
+ * With validate_response_checksum set, the download discovers the object with a HEAD, whose checksum
+ * describes the whole object, so it is taken at the meta request level (a composite checksum is still
+ * rejected there, since its trailing "-N" makes the value the wrong length). Combinable
+ * algorithms then have each part digest its own body and fold the digests together when the meta request
+ * finishes; the rest fall back to feeding the running sum from the delivery thread in object order. Looping
+ * the whole priority list covers both branches.
+ *
+ * s_s3_test_validate_checksum asserts the whole-object checksum was actually validated, so a part that
+ * failed to contribute its digest fails the test rather than silently downgrading to unvalidated. */
+static int s_test_s3_multipart_get_full_object_checksum_helper(
+    struct aws_allocator *allocator,
+    void *ctx,
+    enum aws_s3_tester_full_object_checksum full_object_checksum) {
+    (void)ctx;
+
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    /* Without an explicit full-object checksum, the object has to stay under the upload's multipart threshold
+     * so the upload is a single PutObject, which is what makes S3 store a whole-object checksum for every
+     * algorithm. With one, the upload can be a real multipart upload that declares the checksum itself. */
+    bool explicit_full_object_checksum = full_object_checksum != AWS_TEST_FOC_NONE;
+    uint32_t object_size_mb = explicit_full_object_checksum ? 10 : 1;
+    size_t upload_part_size = MB_TO_BYTES(5);
+    size_t download_part_size = explicit_full_object_checksum ? MB_TO_BYTES(1) : 64 * 1024;
+
+    struct aws_s3_tester_client_options client_options = {
+        .part_size = upload_part_size,
+    };
+    struct aws_s3_client *client = NULL;
+    ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
+
+    for (size_t i = 0; i < AWS_ARRAY_SIZE(s_checksum_algo_priority_list); i++) {
+        enum aws_s3_checksum_algorithm algorithm = s_checksum_algo_priority_list[i];
+
+        if (explicit_full_object_checksum && !aws_checksum_algorithm_is_combinable(algorithm)) {
+            /* S3 only offers a full object checksum for a multipart upload with the CRCs. The very property
+             * that makes them combinable here is what lets S3 assemble one from the parts on its side. */
+            continue;
+        }
+
+        struct aws_byte_buf path_buf;
+        AWS_ZERO_STRUCT(path_buf);
+        char object_path_sprintf_buffer[128] = "";
+        snprintf(
+            object_path_sprintf_buffer,
+            sizeof(object_path_sprintf_buffer),
+            "/prefix/round_trip/test_multipart_get_foc_%d_%d.txt",
+            algorithm,
+            full_object_checksum);
+        ASSERT_SUCCESS(aws_s3_tester_upload_file_path_init(
+            allocator, &path_buf, aws_byte_cursor_from_c_str(object_path_sprintf_buffer)));
+        struct aws_byte_cursor object_path = aws_byte_cursor_from_buf(&path_buf);
+
+        /*** PUT FILE ***/
+
+        struct aws_s3_tester_meta_request_options put_options = {
+            .allocator = allocator,
+            .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+            .client = client,
+            .part_size = upload_part_size,
+            .checksum_algorithm = algorithm,
+            .validate_get_response_checksum = false,
+            .put_options =
+                {
+                    .object_size_mb = object_size_mb,
+                    .object_path_override = object_path,
+                    .full_object_checksum = full_object_checksum,
+                },
+        };
+
+        ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &put_options, NULL));
+
+        /*** GET FILE ***/
+
+        struct aws_s3_tester_meta_request_options get_options = {
+            .allocator = allocator,
+            .meta_request_type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+            .validate_type = AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_SUCCESS,
+            .client = client,
+            .part_size = download_part_size,
+            .expected_validate_checksum_alg = algorithm,
+            .validate_get_response_checksum = true,
+            .get_options =
+                {
+                    .object_path = object_path,
+                },
+            .finish_callback = s_s3_test_validate_checksum,
+        };
+
+        struct aws_s3_meta_request_test_results out_results;
+        aws_s3_meta_request_test_results_init(&out_results, allocator);
+        ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &get_options, &out_results));
+
+        ASSERT_UINT_EQUALS(AWS_ERROR_SUCCESS, out_results.finished_error_code);
+        ASSERT_TRUE(out_results.did_validate);
+        ASSERT_UINT_EQUALS(algorithm, out_results.validation_algorithm);
+        /* Every byte must have been delivered, otherwise a passing checksum would be meaningless. */
+        ASSERT_UINT_EQUALS(MB_TO_BYTES((uint64_t)object_size_mb), out_results.received_body_size);
+
+        aws_s3_meta_request_test_results_clean_up(&out_results);
+        aws_byte_buf_clean_up(&path_buf);
+    }
+
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+
+    return 0;
+}
+
+/* Whole-object checksum from a single PutObject, downloaded in 16 parts. Covers all algorithms. */
+AWS_TEST_CASE(test_s3_multipart_get_whole_object_checksum, s_test_s3_multipart_get_whole_object_checksum)
+static int s_test_s3_multipart_get_whole_object_checksum(struct aws_allocator *allocator, void *ctx) {
+    return s_test_s3_multipart_get_full_object_checksum_helper(allocator, ctx, AWS_TEST_FOC_NONE);
+}
+
+/* Full-object checksum declared on a multipart upload, downloaded in 10 parts. S3 only supports this for the
+ * CRCs, which are exactly the combinable algorithms, so this variant only exercises the combine path. The
+ * non-combinable fallback is covered by test_s3_multipart_get_whole_object_checksum above, where a single
+ * PutObject gives S3 a whole-object checksum for any algorithm. */
+AWS_TEST_CASE(test_s3_multipart_get_full_object_checksum_header, s_test_s3_multipart_get_full_object_checksum_header)
+static int s_test_s3_multipart_get_full_object_checksum_header(struct aws_allocator *allocator, void *ctx) {
+    return s_test_s3_multipart_get_full_object_checksum_helper(allocator, ctx, AWS_TEST_FOC_HEADER);
+}
+
+AWS_TEST_CASE(
+    test_s3_multipart_get_full_object_checksum_callback,
+    s_test_s3_multipart_get_full_object_checksum_callback)
+static int s_test_s3_multipart_get_full_object_checksum_callback(struct aws_allocator *allocator, void *ctx) {
+    return s_test_s3_multipart_get_full_object_checksum_helper(allocator, ctx, AWS_TEST_FOC_CALLBACK);
 }
 
 /* Test the multipart uploaded object was downloaded with same part size, which will download the object matches all the
@@ -4774,9 +6092,10 @@ static int s_test_s3_download_multipart_file_with_checksum(struct aws_allocator 
 
     ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
     get_options.client = client;
-    get_options.finish_callback = s_s3_test_validate_checksum;
+    /* Wrong hint causes buffer-sized ranged gets that don't align to S3 part boundaries, so no checksum. */
+    get_options.finish_callback = s_s3_test_no_validate_checksum;
 
-    /* will do GetPart first */
+    /* will do GetPart, cancel and do ranged Gets that don't align to part boundaries */
     ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &get_options, NULL));
     client = aws_s3_client_release(client);
     tester.bound_to_client = false;
@@ -4797,9 +6116,12 @@ static int s_test_s3_download_multipart_file_with_checksum(struct aws_allocator 
 
     ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
     get_options.client = client;
+    /* Wrong hint causes mismatch; ranged get spans full object, misaligned from stored parts, so no checksum. */
+    get_options.finish_callback = s_s3_test_no_validate_checksum;
     ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &get_options, NULL));
     client = aws_s3_client_release(client);
     tester.bound_to_client = false;
+
     aws_byte_buf_clean_up(&path_buf);
     aws_s3_tester_clean_up(&tester);
 
@@ -5212,6 +6534,40 @@ static int s_check_metrics_helper(
     return AWS_OP_SUCCESS;
 }
 
+/* Same range checks as s_check_metrics_helper, but locates the GET_OBJECT metric by part number rather
+ * than by position in the list. succeed_metrics is appended as requests complete, and parallel writes
+ * let parts complete out of order, so a part's index is not its part number. */
+static int s_check_get_part_metrics_helper(
+    struct aws_s3_meta_request_test_results *test_results,
+    size_t expected_part_number,
+    size_t expected_range_start,
+    size_t expected_range_end) {
+
+    size_t num_metrics = aws_array_list_length(&test_results->synced_data.succeed_metrics);
+    for (size_t i = 0; i < num_metrics; ++i) {
+        struct aws_s3_request_metrics *metrics = NULL;
+        ASSERT_SUCCESS(aws_array_list_get_at(&test_results->synced_data.succeed_metrics, (void **)&metrics, i));
+
+        enum aws_s3_request_type request_type = AWS_S3_REQUEST_TYPE_UNKNOWN;
+        aws_s3_request_metrics_get_request_type(metrics, &request_type);
+        uint32_t part_number = 0;
+        aws_s3_request_metrics_get_part_number(metrics, &part_number);
+        if (request_type != AWS_S3_REQUEST_TYPE_GET_OBJECT || part_number != expected_part_number) {
+            continue;
+        }
+
+        uint64_t range_start = 0;
+        uint64_t range_end = 0;
+        aws_s3_request_metrics_get_part_range_start(metrics, &range_start);
+        aws_s3_request_metrics_get_part_range_end(metrics, &range_end);
+        ASSERT_UINT_EQUALS(expected_range_start, range_start);
+        ASSERT_UINT_EQUALS(expected_range_end, range_end);
+        return AWS_OP_SUCCESS;
+    }
+
+    FAIL("No succeeded GET_OBJECT metric for part %zu", expected_part_number);
+}
+
 AWS_TEST_CASE(
     test_s3_round_trip_dynamic_range_size_download_multipart,
     s_test_s3_round_trip_dynamic_range_size_download_multipart)
@@ -5299,12 +6655,10 @@ static int s_test_s3_round_trip_dynamic_range_size_download_multipart(struct aws
         ASSERT_UINT_EQUALS(3, aws_array_list_length(&test_results.synced_data.succeed_metrics));
         /* First request made was head object and the range should be 0 */
         ASSERT_SUCCESS(s_check_metrics_helper(&test_results, 0, AWS_S3_REQUEST_TYPE_HEAD_OBJECT, 0, 0, 0));
-        /* Second request made should be get with range and range from 0 to stored part size -1. */
-        ASSERT_SUCCESS(
-            s_check_metrics_helper(&test_results, 1, AWS_S3_REQUEST_TYPE_GET_OBJECT, 1, 0, aligned_part_size - 1));
+        /* Part 1 covers 0 to the stored part size - 1. */
+        ASSERT_SUCCESS(s_check_get_part_metrics_helper(&test_results, 1, 0, aligned_part_size - 1));
         /* The last part will be ending with the total size of the object */
-        ASSERT_SUCCESS(s_check_metrics_helper(
-            &test_results, 2, AWS_S3_REQUEST_TYPE_GET_OBJECT, 2, aligned_part_size, object_size - 1));
+        ASSERT_SUCCESS(s_check_get_part_metrics_helper(&test_results, 2, aligned_part_size, object_size - 1));
 
         aws_s3_meta_request_test_results_clean_up(&test_results);
 
@@ -5329,14 +6683,11 @@ static int s_test_s3_round_trip_dynamic_range_size_download_multipart(struct aws
         ASSERT_FALSE(test_results.did_validate);
         /* The tests has been done, we are safe to touch the synced data from test results. */
         ASSERT_UINT_EQUALS(3, aws_array_list_length(&test_results.synced_data.succeed_metrics));
-        /* First request made was Get object and the range should be 0 to default range - 1 */
-        ASSERT_SUCCESS(s_check_metrics_helper(
-            &test_results, 0, AWS_S3_REQUEST_TYPE_GET_OBJECT, 1, 0, (size_t)g_default_part_size_fallback - 1));
-        /* Second request made should be get with range and range from 0 to optimal part size. */
-        ASSERT_SUCCESS(s_check_metrics_helper(
+        /* Part 1 is the discovery range: 0 to the default range - 1. */
+        ASSERT_SUCCESS(s_check_get_part_metrics_helper(&test_results, 1, 0, (size_t)g_default_part_size_fallback - 1));
+        /* Part 2 picks up at the default range and runs one optimal part size further. */
+        ASSERT_SUCCESS(s_check_get_part_metrics_helper(
             &test_results,
-            1,
-            AWS_S3_REQUEST_TYPE_GET_OBJECT,
             2,
             (size_t)g_default_part_size_fallback,
             (size_t)g_default_part_size_fallback + aligned_part_size - 1));
@@ -5583,9 +6934,8 @@ static int s_test_s3_round_trip_dynamic_range_size_download_single_part(struct a
         ASSERT_UINT_EQUALS(2, aws_array_list_length(&test_results.synced_data.succeed_metrics));
         /* First request made was head object and the range should be 0 */
         ASSERT_SUCCESS(s_check_metrics_helper(&test_results, 0, AWS_S3_REQUEST_TYPE_HEAD_OBJECT, 0, 0, 0));
-        /* Second request made should be get with range and range from 0 to optimal part size. */
-        ASSERT_SUCCESS(s_check_metrics_helper(
-            &test_results, 1, AWS_S3_REQUEST_TYPE_GET_OBJECT, 1, 0, MB_TO_BYTES(stored_part_size_mb) - 1));
+        /* Part 1 covers 0 to the optimal part size - 1. */
+        ASSERT_SUCCESS(s_check_get_part_metrics_helper(&test_results, 1, 0, MB_TO_BYTES(stored_part_size_mb) - 1));
 
         aws_s3_meta_request_test_results_clean_up(&test_results);
 
@@ -5610,17 +6960,11 @@ static int s_test_s3_round_trip_dynamic_range_size_download_single_part(struct a
         ASSERT_FALSE(test_results.did_validate);
         /* The tests has been done, we are safe to touch the synced data from test results. */
         ASSERT_UINT_EQUALS(2, aws_array_list_length(&test_results.synced_data.succeed_metrics));
-        /* First request made was Get object and the range should be 0 to default range - 1 */
-        ASSERT_SUCCESS(s_check_metrics_helper(
-            &test_results, 0, AWS_S3_REQUEST_TYPE_GET_OBJECT, 1, 0, (size_t)g_default_part_size_fallback - 1));
-        /* Second request made should be get with range and range from 0 to optimal part size. */
-        ASSERT_SUCCESS(s_check_metrics_helper(
-            &test_results,
-            1,
-            AWS_S3_REQUEST_TYPE_GET_OBJECT,
-            2,
-            (size_t)g_default_part_size_fallback,
-            MB_TO_BYTES(stored_part_size_mb) - 1));
+        /* Part 1 is the discovery range: 0 to the default range - 1. */
+        ASSERT_SUCCESS(s_check_get_part_metrics_helper(&test_results, 1, 0, (size_t)g_default_part_size_fallback - 1));
+        /* Part 2 picks up at the default range and runs to the optimal part size. */
+        ASSERT_SUCCESS(s_check_get_part_metrics_helper(
+            &test_results, 2, (size_t)g_default_part_size_fallback, MB_TO_BYTES(stored_part_size_mb) - 1));
         aws_s3_meta_request_test_results_clean_up(&test_results);
 
         /*** GET FILE WITHOUT FORCING -- old behavior should be changed ***/
@@ -5746,6 +7090,7 @@ static int s_test_s3_chunked_then_unchunked(struct aws_allocator *allocator, voi
         .put_options =
             {
                 .object_size_mb = 10,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
                 .object_path_override = chunked_object_path,
             },
     };
@@ -6553,6 +7898,455 @@ static int s_test_s3_put_fail_object_invalid_send_filepath(struct aws_allocator 
     return 0;
 }
 
+/* Verify the max_part_size gate in aws_s3_meta_request_auto_ranged_put_new.
+ *
+ * With a 256 MiB memory limit, the client derives max_part_size = min(mem_limit / 2, 5 GiB)
+ * = 128 MiB. A meta-request-level part size at or below that is accepted; anything above it is
+ * rejected with AWS_ERROR_S3_PART_SIZE_EXCEEDS_MEMORY_LIMIT, because each request would need to
+ * reserve a full part-sized buffer from a pool that only has 128 MiB usable.
+ *
+ * The rejection must be a clean error from aws_s3_client_make_meta_request. Before this gate
+ * existed the oversized reservation reached the buffer pool and tripped a fatal assert.
+ *
+ * Note the body here is an in-memory stream, so streaming is off and the part size is the
+ * reservation size. The file-streaming exemption is covered by the mock server tests.
+ */
+AWS_TEST_CASE(test_s3_put_object_part_size_exceeds_max_part_size, s_test_s3_put_object_part_size_exceeds_max_part_size)
+static int s_test_s3_put_object_part_size_exceeds_max_part_size(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    struct aws_s3_tester_client_options client_options = {
+        .memory_limit_in_bytes = MB_TO_BYTES(256),
+    };
+    struct aws_s3_client *client = NULL;
+    ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
+
+    /* max_part_size is derived as half the memory limit. */
+    ASSERT_UINT_EQUALS(MB_TO_BYTES(128), client->max_part_size);
+
+    struct aws_byte_cursor host_name = aws_byte_cursor_from_c_str("dummy_host");
+    struct aws_byte_cursor object_key = aws_byte_cursor_from_c_str("dummy_key");
+
+    /* Content length must exceed the part size so this stays a multipart upload rather than
+     * dropping to a single-part default meta request, which does not run this gate. */
+    const uint64_t content_length = MB_TO_BYTES((uint64_t)512);
+
+    /* One byte over the limit is rejected. */
+    {
+        struct aws_http_message *message = aws_s3_test_put_object_request_new_without_body(
+            allocator, &host_name, g_test_body_content_type, object_key, content_length, 0 /*flags*/);
+        ASSERT_NOT_NULL(message);
+        struct aws_input_stream *body_stream = aws_s3_test_input_stream_new(allocator, (size_t)content_length);
+        aws_http_message_set_body_stream(message, body_stream);
+
+        struct aws_s3_meta_request_options meta_request_options = {
+            .type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+            .message = message,
+            .part_size = MB_TO_BYTES(128) + 1,
+        };
+        ASSERT_NULL(aws_s3_client_make_meta_request(client, &meta_request_options));
+        ASSERT_INT_EQUALS(AWS_ERROR_S3_PART_SIZE_EXCEEDS_MEMORY_LIMIT, aws_last_error());
+
+        aws_input_stream_release(body_stream);
+        aws_http_message_release(message);
+    }
+
+    /* A part size well over the limit is rejected the same way. */
+    {
+        struct aws_http_message *message = aws_s3_test_put_object_request_new_without_body(
+            allocator, &host_name, g_test_body_content_type, object_key, content_length, 0 /*flags*/);
+        ASSERT_NOT_NULL(message);
+        struct aws_input_stream *body_stream = aws_s3_test_input_stream_new(allocator, (size_t)content_length);
+        aws_http_message_set_body_stream(message, body_stream);
+
+        struct aws_s3_meta_request_options meta_request_options = {
+            .type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+            .message = message,
+            .part_size = MB_TO_BYTES(256),
+        };
+        ASSERT_NULL(aws_s3_client_make_meta_request(client, &meta_request_options));
+        ASSERT_INT_EQUALS(AWS_ERROR_S3_PART_SIZE_EXCEEDS_MEMORY_LIMIT, aws_last_error());
+
+        aws_input_stream_release(body_stream);
+        aws_http_message_release(message);
+    }
+
+    /* Exactly at the limit is accepted: the gate is >, not >=. */
+    {
+        struct aws_http_message *message = aws_s3_test_put_object_request_new_without_body(
+            allocator, &host_name, g_test_body_content_type, object_key, content_length, 0 /*flags*/);
+        ASSERT_NOT_NULL(message);
+        struct aws_input_stream *body_stream = aws_s3_test_input_stream_new(allocator, (size_t)content_length);
+        aws_http_message_set_body_stream(message, body_stream);
+
+        struct aws_s3_meta_request_options meta_request_options = {
+            .type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+            .message = message,
+            .part_size = MB_TO_BYTES(128),
+        };
+        struct aws_s3_meta_request *meta_request = aws_s3_client_make_meta_request(client, &meta_request_options);
+        ASSERT_NOT_NULL(meta_request);
+        ASSERT_UINT_EQUALS(MB_TO_BYTES(128), meta_request->part_size);
+
+        aws_s3_meta_request_cancel(meta_request);
+        aws_s3_meta_request_release(meta_request);
+        aws_input_stream_release(body_stream);
+        aws_http_message_release(message);
+    }
+
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+    return 0;
+}
+
+static int s_assert_make_meta_request_fails(
+    struct aws_allocator *allocator,
+    struct aws_s3_meta_request_options *options,
+    int expected_error) {
+
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    struct aws_s3_tester_client_options client_options;
+    AWS_ZERO_STRUCT(client_options);
+    struct aws_s3_client *client = NULL;
+    ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
+
+    struct aws_s3_meta_request *meta_request = aws_s3_client_make_meta_request(client, options);
+    ASSERT_NULL(meta_request);
+    ASSERT_INT_EQUALS(expected_error, aws_last_error());
+
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+    return 0;
+}
+
+AWS_TEST_CASE(test_s3_request_body_fail_null_ptr, s_test_s3_request_body_fail_null_ptr)
+static int s_test_s3_request_body_fail_null_ptr(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    struct aws_byte_cursor host_name = aws_byte_cursor_from_c_str("dummy_host");
+    struct aws_byte_cursor object_key = aws_byte_cursor_from_c_str("dummy_key");
+
+    struct aws_http_message *message = aws_s3_test_put_object_request_new_without_body(
+        allocator, &host_name, g_test_body_content_type, object_key, 1024 /*content_length*/, 0 /*flags*/);
+    ASSERT_NOT_NULL(message);
+
+    struct aws_s3_meta_request_options meta_request_options = {
+        .type = AWS_S3_META_REQUEST_TYPE_DEFAULT,
+        .operation_name = aws_byte_cursor_from_c_str("PutObject"),
+        .message = message,
+        .request_body = {.ptr = NULL, .len = 1024},
+    };
+    ASSERT_SUCCESS(s_assert_make_meta_request_fails(allocator, &meta_request_options, AWS_ERROR_INVALID_ARGUMENT));
+
+    aws_http_message_release(message);
+    return 0;
+}
+
+AWS_TEST_CASE(test_s3_request_body_fail_non_default_type, s_test_s3_request_body_fail_non_default_type)
+static int s_test_s3_request_body_fail_non_default_type(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    struct aws_byte_cursor host_name = aws_byte_cursor_from_c_str("dummy_host");
+    struct aws_byte_cursor object_key = aws_byte_cursor_from_c_str("dummy_key");
+    struct aws_byte_cursor body = aws_byte_cursor_from_c_str("hello world");
+
+    struct aws_http_message *message = aws_s3_test_put_object_request_new_without_body(
+        allocator, &host_name, g_test_body_content_type, object_key, body.len, 0 /*flags*/);
+    ASSERT_NOT_NULL(message);
+
+    /* request_body is supported for DEFAULT and PUT_OBJECT only. */
+    struct aws_s3_meta_request_options meta_request_options = {
+        .type = AWS_S3_META_REQUEST_TYPE_COPY_OBJECT,
+        .message = message,
+        .request_body = body,
+    };
+    ASSERT_SUCCESS(s_assert_make_meta_request_fails(allocator, &meta_request_options, AWS_ERROR_INVALID_ARGUMENT));
+
+    aws_http_message_release(message);
+    return 0;
+}
+
+AWS_TEST_CASE(test_s3_request_body_fail_content_length_mismatch, s_test_s3_request_body_fail_content_length_mismatch)
+static int s_test_s3_request_body_fail_content_length_mismatch(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    struct aws_byte_cursor host_name = aws_byte_cursor_from_c_str("dummy_host");
+    struct aws_byte_cursor object_key = aws_byte_cursor_from_c_str("dummy_key");
+    struct aws_byte_cursor body = aws_byte_cursor_from_c_str("hello world");
+
+    struct aws_http_message *message = aws_s3_test_put_object_request_new_without_body(
+        allocator, &host_name, g_test_body_content_type, object_key, body.len + 1 /*content_length*/, 0 /*flags*/);
+    ASSERT_NOT_NULL(message);
+
+    struct aws_s3_meta_request_options meta_request_options = {
+        .type = AWS_S3_META_REQUEST_TYPE_DEFAULT,
+        .operation_name = aws_byte_cursor_from_c_str("PutObject"),
+        .message = message,
+        .request_body = body,
+    };
+    ASSERT_SUCCESS(
+        s_assert_make_meta_request_fails(allocator, &meta_request_options, AWS_ERROR_S3_INCORRECT_CONTENT_LENGTH));
+
+    aws_http_message_release(message);
+    return 0;
+}
+
+AWS_TEST_CASE(test_s3_request_body_fail_with_send_filepath, s_test_s3_request_body_fail_with_send_filepath)
+static int s_test_s3_request_body_fail_with_send_filepath(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    /* Write a small file to disk so send_filepath alone would be valid. */
+    struct aws_byte_cursor file_contents = aws_byte_cursor_from_c_str("hello world");
+    struct aws_input_stream *file_stream = aws_input_stream_new_from_cursor(allocator, &file_contents);
+    ASSERT_NOT_NULL(file_stream);
+    struct aws_string *filepath_str =
+        aws_s3_tester_create_file(allocator, aws_byte_cursor_from_c_str("request_body_conflict"), file_stream);
+    ASSERT_NOT_NULL(filepath_str);
+
+    struct aws_byte_cursor host_name = aws_byte_cursor_from_c_str("dummy_host");
+    struct aws_byte_cursor object_key = aws_byte_cursor_from_c_str("dummy_key");
+
+    struct aws_http_message *message = aws_s3_test_put_object_request_new_without_body(
+        allocator, &host_name, g_test_body_content_type, object_key, file_contents.len, 0 /*flags*/);
+    ASSERT_NOT_NULL(message);
+
+    struct aws_s3_meta_request_options meta_request_options = {
+        .type = AWS_S3_META_REQUEST_TYPE_DEFAULT,
+        .operation_name = aws_byte_cursor_from_c_str("PutObject"),
+        .message = message,
+        .send_filepath = aws_byte_cursor_from_string(filepath_str),
+        .request_body = file_contents,
+    };
+    ASSERT_SUCCESS(s_assert_make_meta_request_fails(allocator, &meta_request_options, AWS_ERROR_INVALID_ARGUMENT));
+
+    aws_http_message_release(message);
+    aws_input_stream_release(file_stream);
+    aws_file_delete(filepath_str);
+    aws_string_destroy(filepath_str);
+    return 0;
+}
+
+/* Test that a zero-length `request_body` with a non-NULL pointer (a caller opting in to an empty body) is still
+ * validated: it must be rejected on a non-DEFAULT meta request type, just like a non-empty request_body. */
+AWS_TEST_CASE(
+    test_s3_request_body_zero_length_fail_non_default_type,
+    s_test_s3_request_body_zero_length_fail_non_default_type)
+static int s_test_s3_request_body_zero_length_fail_non_default_type(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    struct aws_byte_cursor host_name = aws_byte_cursor_from_c_str("dummy_host");
+    struct aws_byte_cursor object_key = aws_byte_cursor_from_c_str("dummy_key");
+
+    /* Use a GET meta request: it needs no body source, so the only thing that can reject this is the
+     * request_body type validation (DEFAULT and PUT_OBJECT only). */
+    struct aws_http_message *message = aws_s3_test_get_object_request_new(allocator, host_name, object_key);
+    ASSERT_NOT_NULL(message);
+
+    uint8_t body_storage[1];
+    struct aws_byte_cursor empty_body = {.ptr = body_storage, .len = 0};
+
+    struct aws_s3_meta_request_options meta_request_options = {
+        .type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+        .message = message,
+        .request_body = empty_body,
+    };
+    ASSERT_SUCCESS(s_assert_make_meta_request_fails(allocator, &meta_request_options, AWS_ERROR_INVALID_ARGUMENT));
+
+    aws_http_message_release(message);
+    return 0;
+}
+
+/* Test that a zero-length `request_body` with a non-NULL pointer counts as a body source, so combining it with
+ * another body source (send_filepath) is rejected. */
+AWS_TEST_CASE(
+    test_s3_request_body_zero_length_fail_with_send_filepath,
+    s_test_s3_request_body_zero_length_fail_with_send_filepath)
+static int s_test_s3_request_body_zero_length_fail_with_send_filepath(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    /* Write a small file to disk so send_filepath alone would be valid. */
+    struct aws_byte_cursor file_contents = aws_byte_cursor_from_c_str("hello world");
+    struct aws_input_stream *file_stream = aws_input_stream_new_from_cursor(allocator, &file_contents);
+    ASSERT_NOT_NULL(file_stream);
+    struct aws_string *filepath_str =
+        aws_s3_tester_create_file(allocator, aws_byte_cursor_from_c_str("request_body_zero_len_conflict"), file_stream);
+    ASSERT_NOT_NULL(filepath_str);
+
+    struct aws_byte_cursor host_name = aws_byte_cursor_from_c_str("dummy_host");
+    struct aws_byte_cursor object_key = aws_byte_cursor_from_c_str("dummy_key");
+
+    /* Content-Length 0 matches the zero-length request_body, so the only error is the dual body source (not a
+     * content-length mismatch). */
+    struct aws_http_message *message = aws_s3_test_put_object_request_new_without_body(
+        allocator, &host_name, g_test_body_content_type, object_key, 0 /*content_length*/, 0 /*flags*/);
+    ASSERT_NOT_NULL(message);
+
+    /* Non-NULL pointer, zero length: still a body source, so this conflicts with send_filepath. */
+    uint8_t body_storage[1];
+    struct aws_byte_cursor empty_body = {.ptr = body_storage, .len = 0};
+
+    struct aws_s3_meta_request_options meta_request_options = {
+        .type = AWS_S3_META_REQUEST_TYPE_DEFAULT,
+        .operation_name = aws_byte_cursor_from_c_str("PutObject"),
+        .message = message,
+        .send_filepath = aws_byte_cursor_from_string(filepath_str),
+        .request_body = empty_body,
+    };
+    ASSERT_SUCCESS(s_assert_make_meta_request_fails(allocator, &meta_request_options, AWS_ERROR_INVALID_ARGUMENT));
+
+    aws_http_message_release(message);
+    aws_input_stream_release(file_stream);
+    aws_file_delete(filepath_str);
+    aws_string_destroy(filepath_str);
+    return 0;
+}
+
+/* An expected checksum the client cannot make sense of has to be rejected up front, rather than downloading the
+ * object and reporting a mismatch that says nothing about the data. */
+AWS_TEST_CASE(test_s3_expected_checksum_invalid_options, s_test_s3_expected_checksum_invalid_options)
+static int s_test_s3_expected_checksum_invalid_options(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    struct aws_byte_cursor host_name = aws_byte_cursor_from_c_str("dummy_host");
+    struct aws_http_message *message =
+        aws_s3_test_get_object_request_new(allocator, host_name, g_pre_existing_object_1MB);
+    ASSERT_NOT_NULL(message);
+
+    /* The value without the algorithm to interpret it with. */
+    {
+        struct aws_s3_checksum_config checksum_config = {
+            .expected_checksum = aws_byte_cursor_from_c_str("wyCR/w=="),
+        };
+        struct aws_s3_meta_request_options meta_request_options = {
+            .type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+            .message = message,
+            .checksum_config = &checksum_config,
+        };
+        ASSERT_SUCCESS(s_assert_make_meta_request_fails(allocator, &meta_request_options, AWS_ERROR_INVALID_ARGUMENT));
+    }
+
+    /* The algorithm without a value. */
+    {
+        struct aws_s3_checksum_config checksum_config = {
+            .expected_checksum_algorithm = AWS_SCA_CRC32,
+        };
+        struct aws_s3_meta_request_options meta_request_options = {
+            .type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+            .message = message,
+            .checksum_config = &checksum_config,
+        };
+        ASSERT_SUCCESS(s_assert_make_meta_request_fails(allocator, &meta_request_options, AWS_ERROR_INVALID_ARGUMENT));
+    }
+
+    /* A CRC32 value given as SHA256: not the length one digest of that algorithm encodes to. */
+    {
+        struct aws_s3_checksum_config checksum_config = {
+            .expected_checksum = aws_byte_cursor_from_c_str("wyCR/w=="),
+            .expected_checksum_algorithm = AWS_SCA_SHA256,
+        };
+        struct aws_s3_meta_request_options meta_request_options = {
+            .type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+            .message = message,
+            .checksum_config = &checksum_config,
+        };
+        ASSERT_SUCCESS(s_assert_make_meta_request_fails(allocator, &meta_request_options, AWS_ERROR_INVALID_ARGUMENT));
+    }
+
+    /* A composite checksum, whose "-N" suffix describes an object's parts and not any span of bytes. */
+    {
+        struct aws_s3_checksum_config checksum_config = {
+            .expected_checksum = aws_byte_cursor_from_c_str("wyCR/w==-4"),
+            .expected_checksum_algorithm = AWS_SCA_CRC32,
+        };
+        struct aws_s3_meta_request_options meta_request_options = {
+            .type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+            .message = message,
+            .checksum_config = &checksum_config,
+        };
+        ASSERT_SUCCESS(s_assert_make_meta_request_fails(allocator, &meta_request_options, AWS_ERROR_INVALID_ARGUMENT));
+    }
+
+    /* Only a download has object data for the value to cover, which a default meta request running some other
+     * operation does not return. */
+    {
+        struct aws_s3_checksum_config checksum_config = {
+            .expected_checksum = aws_byte_cursor_from_c_str("wyCR/w=="),
+            .expected_checksum_algorithm = AWS_SCA_CRC32,
+        };
+        struct aws_s3_meta_request_options meta_request_options = {
+            .type = AWS_S3_META_REQUEST_TYPE_DEFAULT,
+            .operation_name = aws_byte_cursor_from_c_str("HeadObject"),
+            .message = message,
+            .checksum_config = &checksum_config,
+        };
+        ASSERT_SUCCESS(s_assert_make_meta_request_fails(allocator, &meta_request_options, AWS_ERROR_INVALID_ARGUMENT));
+    }
+
+    /* Nor does a default meta request that names no operation at all. */
+    {
+        struct aws_s3_checksum_config checksum_config = {
+            .expected_checksum = aws_byte_cursor_from_c_str("wyCR/w=="),
+            .expected_checksum_algorithm = AWS_SCA_CRC32,
+        };
+        struct aws_s3_meta_request_options meta_request_options = {
+            .type = AWS_S3_META_REQUEST_TYPE_DEFAULT,
+            .message = message,
+            .checksum_config = &checksum_config,
+        };
+        ASSERT_SUCCESS(s_assert_make_meta_request_fails(allocator, &meta_request_options, AWS_ERROR_INVALID_ARGUMENT));
+    }
+
+    /* AWS_SCVM_REQUEST_ONLY asks for nothing spanning more than one response to be validated, which is the
+     * opposite of supplying a checksum that covers the whole download. */
+    {
+        struct aws_s3_checksum_config checksum_config = {
+            .expected_checksum = aws_byte_cursor_from_c_str("wyCR/w=="),
+            .expected_checksum_algorithm = AWS_SCA_CRC32,
+            .response_checksum_validation_mode = AWS_SCVM_REQUEST_ONLY,
+        };
+        struct aws_s3_meta_request_options meta_request_options = {
+            .type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+            .message = message,
+            .checksum_config = &checksum_config,
+        };
+        ASSERT_SUCCESS(s_assert_make_meta_request_fails(allocator, &meta_request_options, AWS_ERROR_INVALID_ARGUMENT));
+    }
+
+    aws_http_message_release(message);
+    return 0;
+}
+
+/* A validation mode this version of the client knows nothing about cannot be honored, and silently downloading
+ * unvalidated data would be worse than saying so. */
+AWS_TEST_CASE(test_s3_checksum_validation_mode_invalid_options, s_test_s3_checksum_validation_mode_invalid_options)
+static int s_test_s3_checksum_validation_mode_invalid_options(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    struct aws_byte_cursor host_name = aws_byte_cursor_from_c_str("dummy_host");
+    struct aws_http_message *message =
+        aws_s3_test_get_object_request_new(allocator, host_name, g_pre_existing_object_1MB);
+    ASSERT_NOT_NULL(message);
+
+    struct aws_s3_checksum_config checksum_config = {
+        .validate_response_checksum = true,
+        .response_checksum_validation_mode = (enum aws_s3_checksum_validation_mode)(AWS_SCVM_FULL_OBJECT + 1),
+    };
+    struct aws_s3_meta_request_options meta_request_options = {
+        .type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+        .message = message,
+        .checksum_config = &checksum_config,
+    };
+    ASSERT_SUCCESS(s_assert_make_meta_request_fails(allocator, &meta_request_options, AWS_ERROR_INVALID_ARGUMENT));
+
+    aws_http_message_release(message);
+    return 0;
+}
+
 /* Test that the parallel read stream failed to send read the second part. */
 AWS_TEST_CASE(test_s3_put_fail_object_bad_parallel_read_stream, s_test_s3_put_fail_object_bad_parallel_read_stream)
 static int s_test_s3_put_fail_object_bad_parallel_read_stream(struct aws_allocator *allocator, void *ctx) {
@@ -6722,11 +8516,9 @@ static int s_test_s3_put_object_clamp_part_size(struct aws_allocator *allocator,
 
     struct aws_s3_client_config client_config = {
         .part_size = 64 * 1024,
-        .max_part_size = 64 * 1024,
     };
 
     ASSERT_TRUE(client_config.part_size < g_s3_min_upload_part_size);
-    ASSERT_TRUE(client_config.max_part_size < g_s3_min_upload_part_size);
 
     ASSERT_SUCCESS(aws_s3_tester_bind_client(
         &tester, &client_config, AWS_S3_TESTER_BIND_CLIENT_REGION | AWS_S3_TESTER_BIND_CLIENT_SIGNING));
@@ -6743,10 +8535,12 @@ static int s_test_s3_put_object_clamp_part_size(struct aws_allocator *allocator,
     struct aws_s3_tester_meta_request_options put_options = {
         .allocator = allocator,
         .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .checksum_algorithm = AWS_SCA_CRC64NVME,
         .client = client,
         .put_options =
             {
                 .object_size_mb = 10,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
             },
     };
 
@@ -6770,6 +8564,15 @@ static int s_get_expected_user_agent(struct aws_allocator *allocator, struct aws
     const struct aws_byte_cursor forward_slash = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("/");
     const struct aws_byte_cursor single_space = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL(" ");
 
+    /* The platform token is the detected EC2 instance type, or "unknown" when it could not be determined.
+     * Creating a client warms the loader's instance-type cache (aws_s3_client_new consults the platform info
+     * to size its memory pool), so on EC2 the header carries a real instance type. Resolve it the same way
+     * aws_s3_add_user_agent_header does so this expectation holds both on and off EC2. */
+    struct aws_byte_cursor platform_cursor = aws_s3_get_current_platform_ec2_intance_type(true /* cached_only */);
+    if (platform_cursor.len == 0) {
+        platform_cursor = g_user_agent_header_unknown;
+    }
+
     ASSERT_SUCCESS(aws_byte_buf_init(dest, allocator, 32));
     ASSERT_SUCCESS(aws_byte_buf_append_dynamic(dest, &g_user_agent_header_product_name));
     ASSERT_SUCCESS(aws_byte_buf_append_dynamic(dest, &forward_slash));
@@ -6777,7 +8580,7 @@ static int s_get_expected_user_agent(struct aws_allocator *allocator, struct aws
     ASSERT_SUCCESS(aws_byte_buf_append_dynamic(dest, &single_space));
     ASSERT_SUCCESS(aws_byte_buf_append_dynamic(dest, &g_user_agent_header_platform));
     ASSERT_SUCCESS(aws_byte_buf_append_dynamic(dest, &forward_slash));
-    ASSERT_SUCCESS(aws_byte_buf_append_dynamic(dest, &g_user_agent_header_unknown));
+    ASSERT_SUCCESS(aws_byte_buf_append_dynamic(dest, &platform_cursor));
     return AWS_OP_SUCCESS;
 }
 
@@ -6802,7 +8605,7 @@ static int s_test_add_user_agent_header(struct aws_allocator *allocator, void *c
 
         struct aws_http_message *message = aws_http_message_new_request(allocator);
 
-        aws_s3_add_user_agent_header(allocator, message);
+        aws_s3_add_user_agent_header(allocator, message, 0);
 
         struct aws_http_headers *headers = aws_http_message_get_headers(message);
 
@@ -6832,7 +8635,7 @@ static int s_test_add_user_agent_header(struct aws_allocator *allocator, void *c
 
         ASSERT_SUCCESS(aws_http_headers_add(headers, g_user_agent_header_name, dummy_agent_header_value));
 
-        aws_s3_add_user_agent_header(allocator, message);
+        aws_s3_add_user_agent_header(allocator, message, 0);
 
         {
             struct aws_byte_cursor user_agent_value;
@@ -6850,6 +8653,367 @@ static int s_test_add_user_agent_header(struct aws_allocator *allocator, void *c
     }
 
     aws_byte_buf_clean_up(&expected_user_agent_value_buf);
+    aws_s3_tester_clean_up(&tester);
+
+    return 0;
+}
+
+/* Test that feature IDs flags produce the correct m/ section in the User-Agent header. */
+AWS_TEST_CASE(test_add_user_agent_header_feature_ids, s_test_add_user_agent_header_feature_ids)
+static int s_test_add_user_agent_header_feature_ids(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    struct aws_s3_tester tester;
+    AWS_ZERO_STRUCT(tester);
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    /* Test with multiple flags set */
+    {
+        struct aws_http_message *message = aws_http_message_new_request(allocator);
+
+        uint32_t metrics = AWS_S3_FEATURE_ID_CUSTOM_PART_SIZE | AWS_S3_FEATURE_ID_ON_EC2 | AWS_S3_FEATURE_ID_FILE_PATH;
+        aws_s3_add_user_agent_header(allocator, message, metrics);
+
+        struct aws_byte_cursor user_agent_value;
+        AWS_ZERO_STRUCT(user_agent_value);
+        struct aws_http_headers *headers = aws_http_message_get_headers(message);
+        ASSERT_SUCCESS(aws_http_headers_get(headers, g_user_agent_header_name, &user_agent_value));
+
+        /* The header should end with " m/AX,Aa,Ab" */
+        struct aws_byte_cursor expected_metrics = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL(" m/AX,Aa,Ab");
+        ASSERT_TRUE(user_agent_value.len >= expected_metrics.len);
+        struct aws_byte_cursor tail = {
+            .ptr = user_agent_value.ptr + user_agent_value.len - expected_metrics.len,
+            .len = expected_metrics.len,
+        };
+        ASSERT_TRUE(aws_byte_cursor_eq(&tail, &expected_metrics));
+
+        aws_http_message_release(message);
+    }
+
+    /* Test with no flags: no m/ section should appear */
+    {
+        struct aws_http_message *message = aws_http_message_new_request(allocator);
+
+        aws_s3_add_user_agent_header(allocator, message, 0);
+
+        struct aws_byte_cursor user_agent_value;
+        AWS_ZERO_STRUCT(user_agent_value);
+        struct aws_http_headers *headers = aws_http_message_get_headers(message);
+        ASSERT_SUCCESS(aws_http_headers_get(headers, g_user_agent_header_name, &user_agent_value));
+
+        /* Should NOT contain " m/" */
+        struct aws_byte_cursor m_prefix = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL(" m/");
+        ASSERT_FALSE(aws_byte_cursor_find_exact(&user_agent_value, &m_prefix, NULL) == AWS_OP_SUCCESS);
+
+        aws_http_message_release(message);
+    }
+
+    /* Test with single flag: CUSTOM_PART_SIZE only */
+    {
+        struct aws_http_message *message = aws_http_message_new_request(allocator);
+
+        aws_s3_add_user_agent_header(allocator, message, AWS_S3_FEATURE_ID_CUSTOM_PART_SIZE);
+
+        struct aws_byte_cursor user_agent_value;
+        AWS_ZERO_STRUCT(user_agent_value);
+        struct aws_http_headers *headers = aws_http_message_get_headers(message);
+        ASSERT_SUCCESS(aws_http_headers_get(headers, g_user_agent_header_name, &user_agent_value));
+
+        /* Should end with " m/AX" (no comma, single metric) */
+        struct aws_byte_cursor expected_metrics = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL(" m/AX");
+        ASSERT_TRUE(user_agent_value.len >= expected_metrics.len);
+        struct aws_byte_cursor tail = {
+            .ptr = user_agent_value.ptr + user_agent_value.len - expected_metrics.len,
+            .len = expected_metrics.len,
+        };
+        ASSERT_TRUE(aws_byte_cursor_eq(&tail, &expected_metrics));
+
+        aws_http_message_release(message);
+    }
+
+    aws_s3_tester_clean_up(&tester);
+
+    return 0;
+}
+
+/* Run aws_s3_add_user_agent_header against `input_header` (NULL for none) and assert the result is
+ * `expected_kept` + a space (when non-NULL), the CRT product tokens, then `expected_metrics_suffix`. */
+static int s_assert_merged_user_agent(
+    struct aws_allocator *allocator,
+    const char *input_header,
+    uint32_t feature_ids,
+    const char *expected_kept,
+    const char *expected_metrics_suffix) {
+
+    const struct aws_byte_cursor single_space = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL(" ");
+
+    struct aws_byte_buf crt_tokens;
+    ASSERT_SUCCESS(s_get_expected_user_agent(allocator, &crt_tokens));
+    struct aws_byte_cursor crt_tokens_cursor = aws_byte_cursor_from_buf(&crt_tokens);
+
+    struct aws_byte_buf expected;
+    ASSERT_SUCCESS(aws_byte_buf_init(&expected, allocator, 256));
+    if (expected_kept != NULL) {
+        struct aws_byte_cursor kept_cursor = aws_byte_cursor_from_c_str(expected_kept);
+        ASSERT_SUCCESS(aws_byte_buf_append_dynamic(&expected, &kept_cursor));
+        ASSERT_SUCCESS(aws_byte_buf_append_dynamic(&expected, &single_space));
+    }
+    ASSERT_SUCCESS(aws_byte_buf_append_dynamic(&expected, &crt_tokens_cursor));
+    struct aws_byte_cursor suffix_cursor = aws_byte_cursor_from_c_str(expected_metrics_suffix);
+    ASSERT_SUCCESS(aws_byte_buf_append_dynamic(&expected, &suffix_cursor));
+
+    struct aws_http_message *message = aws_http_message_new_request(allocator);
+    struct aws_http_headers *headers = aws_http_message_get_headers(message);
+    ASSERT_NOT_NULL(headers);
+    if (input_header != NULL) {
+        ASSERT_SUCCESS(
+            aws_http_headers_add(headers, g_user_agent_header_name, aws_byte_cursor_from_c_str(input_header)));
+    }
+
+    aws_s3_add_user_agent_header(allocator, message, feature_ids);
+
+    struct aws_byte_cursor actual;
+    AWS_ZERO_STRUCT(actual);
+    ASSERT_SUCCESS(aws_http_headers_get(headers, g_user_agent_header_name, &actual));
+    ASSERT_BIN_ARRAYS_EQUALS(expected.buffer, expected.len, actual.ptr, actual.len);
+
+    aws_http_message_release(message);
+    aws_byte_buf_clean_up(&expected);
+    aws_byte_buf_clean_up(&crt_tokens);
+    return AWS_OP_SUCCESS;
+}
+
+/* An SDK-written m/ section must be merged into ours, not duplicated or swallowed. */
+AWS_TEST_CASE(test_add_user_agent_header_merge_existing_metrics, s_test_add_user_agent_header_merge_existing_metrics)
+static int s_test_add_user_agent_header_merge_existing_metrics(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    struct aws_s3_tester tester;
+    AWS_ZERO_STRUCT(tester);
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    /* Section is the last token. */
+    ASSERT_SUCCESS(s_assert_merged_user_agent(
+        allocator,
+        "aws-sdk-java/2.30.0 ua/2.1 m/D,E",
+        AWS_S3_FEATURE_ID_CUSTOM_PART_SIZE,
+        "aws-sdk-java/2.30.0 ua/2.1",
+        " m/D,E,AX"));
+
+    /* app/ and lib/ may legally follow the section; they must not be absorbed into the ID list. */
+    ASSERT_SUCCESS(s_assert_merged_user_agent(
+        allocator,
+        "aws-sdk-java/2.30.0 m/D,E app/myapp lib/foobar",
+        AWS_S3_FEATURE_ID_CUSTOM_PART_SIZE | AWS_S3_FEATURE_ID_FILE_PATH,
+        "aws-sdk-java/2.30.0 app/myapp lib/foobar",
+        " m/D,E,AX,Ab"));
+
+    /* More than one section: every ID is kept. */
+    ASSERT_SUCCESS(s_assert_merged_user_agent(
+        allocator, "sdk/1.0 m/D app/x m/E", AWS_S3_FEATURE_ID_ON_EC2, "sdk/1.0 app/x", " m/D,E,Aa"));
+
+    /* A dangling comma must not become an empty metric_id. */
+    ASSERT_SUCCESS(
+        s_assert_merged_user_agent(allocator, "sdk/1.0 m/D,", AWS_S3_FEATURE_ID_ON_EC2, "sdk/1.0", " m/D,Aa"));
+
+    /* Empty section, no CRT IDs: no section emitted. */
+    ASSERT_SUCCESS(s_assert_merged_user_agent(allocator, "sdk/1.0 m/", 0, "sdk/1.0", ""));
+
+    /* "md/" and "platform/m5.xlarge" must not match. */
+    ASSERT_SUCCESS(s_assert_merged_user_agent(
+        allocator, "sdk/1.0 md/internal platform/m5.xlarge", 0, "sdk/1.0 md/internal platform/m5.xlarge", ""));
+
+    /* Header is only the section: no leading space. */
+    ASSERT_SUCCESS(s_assert_merged_user_agent(allocator, "m/D", 0, NULL, " m/D"));
+
+    aws_s3_tester_clean_up(&tester);
+
+    return 0;
+}
+
+/* Helper: create a client from a partially filled config and return its feature_ids with the
+ * environment-dependent ON_EC2 bit masked off (it depends on the host running the test).
+ * Owns a tester per call because aws_s3_tester_bind_client() may only be invoked once per tester. */
+static int s_get_client_feature_ids(
+    struct aws_allocator *allocator,
+    struct aws_s3_client_config *client_config,
+    uint32_t *out_metrics) {
+
+    struct aws_s3_tester tester;
+    AWS_ZERO_STRUCT(tester);
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    /* This test never sends a request, so TLS is irrelevant. AWS_MR_TLS_ENABLED is the zero value, and
+     * under BYO_CRYPTO aws_s3_client_new rejects TLS-enabled configs without tls_connection_options. */
+    client_config->tls_mode = AWS_MR_TLS_DISABLED;
+
+    ASSERT_SUCCESS(aws_s3_tester_bind_client(
+        &tester, client_config, AWS_S3_TESTER_BIND_CLIENT_REGION | AWS_S3_TESTER_BIND_CLIENT_SIGNING));
+
+    struct aws_s3_client *client = aws_s3_client_new(allocator, client_config);
+    ASSERT_NOT_NULL(client);
+
+    *out_metrics = client->feature_ids & ~(uint32_t)AWS_S3_FEATURE_ID_ON_EC2;
+
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+    return AWS_OP_SUCCESS;
+}
+
+/* Test that aws_s3_client_new derives the client-level feature IDs flags correctly.
+ * The CUSTOM_* flags must fire only when the caller set a value AND that value differs from
+ * the default the client would have chosen on its own. */
+AWS_TEST_CASE(test_s3_client_feature_ids, s_test_s3_client_feature_ids)
+static int s_test_s3_client_feature_ids(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    uint32_t metrics = 0;
+
+    /* Nothing configured: no flags. */
+    {
+        struct aws_s3_client_config config;
+        AWS_ZERO_STRUCT(config);
+        ASSERT_SUCCESS(s_get_client_feature_ids(allocator, &config, &metrics));
+        ASSERT_UINT_EQUALS(0, metrics);
+    }
+
+    /* Explicitly passing the defaults is not "custom": no CUSTOM_* flags. */
+    {
+        struct aws_s3_client_config config;
+        AWS_ZERO_STRUCT(config);
+        config.part_size = (size_t)g_default_part_size_fallback;
+        config.throughput_target_gbps = g_default_throughput_target_gbps;
+        ASSERT_SUCCESS(s_get_client_feature_ids(allocator, &config, &metrics));
+        ASSERT_UINT_EQUALS(0, metrics);
+    }
+
+    /* Non-default part size. */
+    {
+        struct aws_s3_client_config config;
+        AWS_ZERO_STRUCT(config);
+        config.part_size = MB_TO_BYTES(16);
+        ASSERT_SUCCESS(s_get_client_feature_ids(allocator, &config, &metrics));
+        ASSERT_UINT_EQUALS(AWS_S3_FEATURE_ID_CUSTOM_PART_SIZE, metrics);
+    }
+
+    /* Non-default throughput target. */
+    {
+        struct aws_s3_client_config config;
+        AWS_ZERO_STRUCT(config);
+        config.throughput_target_gbps = 100.0;
+        ASSERT_SUCCESS(s_get_client_feature_ids(allocator, &config, &metrics));
+        ASSERT_UINT_EQUALS(AWS_S3_FEATURE_ID_CUSTOM_THROUGHPUT, metrics);
+    }
+
+    /* Explicit memory limit that differs from the tier-table default for the given throughput.
+     * 100 Gbps maps to 16 GiB (64-bit) / 2 GiB (32-bit); 512 MiB differs from both. */
+    {
+        struct aws_s3_client_config config;
+        AWS_ZERO_STRUCT(config);
+        config.throughput_target_gbps = 100.0;
+        config.memory_limit_in_bytes = MB_TO_BYTES(512);
+        ASSERT_SUCCESS(s_get_client_feature_ids(allocator, &config, &metrics));
+        ASSERT_UINT_EQUALS(AWS_S3_FEATURE_ID_CUSTOM_THROUGHPUT | AWS_S3_FEATURE_ID_CUSTOM_MEMORY_LIMIT, metrics);
+    }
+
+#if SIZE_BITS == 64
+    /* Explicit memory limit equal to the tier-table default is not "custom". */
+    {
+        struct aws_s3_client_config config;
+        AWS_ZERO_STRUCT(config);
+        config.throughput_target_gbps = 100.0;
+        config.memory_limit_in_bytes = GB_TO_BYTES(16);
+        ASSERT_SUCCESS(s_get_client_feature_ids(allocator, &config, &metrics));
+        ASSERT_UINT_EQUALS(AWS_S3_FEATURE_ID_CUSTOM_THROUGHPUT, metrics);
+    }
+#endif
+
+    /* Memory limit supplied via environment variable counts as configured too. */
+    {
+        const struct aws_string *env_name = aws_string_new_from_c_str(allocator, "AWS_CRT_S3_MEMORY_LIMIT_IN_MB");
+        const struct aws_string *env_value = aws_string_new_from_c_str(allocator, "512");
+        ASSERT_SUCCESS(aws_set_environment_value(env_name, env_value));
+
+        struct aws_s3_client_config config;
+        AWS_ZERO_STRUCT(config);
+        config.throughput_target_gbps = 100.0;
+        int result = s_get_client_feature_ids(allocator, &config, &metrics);
+
+        ASSERT_SUCCESS(aws_unset_environment_value(env_name));
+        aws_string_destroy((struct aws_string *)env_name);
+        aws_string_destroy((struct aws_string *)env_value);
+
+        ASSERT_SUCCESS(result);
+        ASSERT_UINT_EQUALS(AWS_S3_FEATURE_ID_CUSTOM_THROUGHPUT | AWS_S3_FEATURE_ID_CUSTOM_MEMORY_LIMIT, metrics);
+    }
+
+    return 0;
+}
+
+/* Test that aws_s3_meta_request_init_base derives per-request feature IDs from the meta request
+ * options: a per-request part_size override and a file-based transfer (recv_filepath). send_filepath
+ * needs a client to build the parallel stream, so the upload direction is covered by the network test
+ * test_s3_auto_ranged_put_file_sending_user_agent instead. */
+AWS_TEST_CASE(test_s3_meta_request_feature_ids, s_test_s3_meta_request_feature_ids)
+static int s_test_s3_meta_request_feature_ids(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    struct aws_s3_tester tester;
+    AWS_ZERO_STRUCT(tester);
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    /* No per-request options: nothing set (no client attached, so no client-level flags either). */
+    {
+        struct aws_s3_meta_request_options options = {
+            .type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+        };
+        struct aws_s3_meta_request *meta_request = aws_s3_tester_mock_meta_request_new_with_options(&tester, &options);
+        ASSERT_NOT_NULL(meta_request);
+        ASSERT_UINT_EQUALS(0, meta_request->feature_ids);
+        aws_s3_meta_request_release(meta_request);
+    }
+
+    /* Per-request part_size equal to the default is not "custom". */
+    {
+        struct aws_s3_meta_request_options options = {
+            .type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+            .part_size = g_default_part_size_fallback,
+        };
+        struct aws_s3_meta_request *meta_request = aws_s3_tester_mock_meta_request_new_with_options(&tester, &options);
+        ASSERT_NOT_NULL(meta_request);
+        ASSERT_UINT_EQUALS(0, meta_request->feature_ids);
+        aws_s3_meta_request_release(meta_request);
+    }
+
+    /* Per-request part_size override that differs from the default. */
+    {
+        struct aws_s3_meta_request_options options = {
+            .type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+            .part_size = MB_TO_BYTES(16),
+        };
+        struct aws_s3_meta_request *meta_request = aws_s3_tester_mock_meta_request_new_with_options(&tester, &options);
+        ASSERT_NOT_NULL(meta_request);
+        ASSERT_UINT_EQUALS(AWS_S3_FEATURE_ID_CUSTOM_PART_SIZE, meta_request->feature_ids);
+        aws_s3_meta_request_release(meta_request);
+    }
+
+    /* Download to a file path. */
+    {
+        struct aws_string *filepath =
+            aws_s3_tester_create_file(allocator, aws_byte_cursor_from_c_str("feature_ids_recv"), NULL);
+        struct aws_s3_meta_request_options options = {
+            .type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+            .recv_filepath = aws_byte_cursor_from_string(filepath),
+        };
+        struct aws_s3_meta_request *meta_request = aws_s3_tester_mock_meta_request_new_with_options(&tester, &options);
+        ASSERT_NOT_NULL(meta_request);
+        ASSERT_UINT_EQUALS(AWS_S3_FEATURE_ID_FILE_PATH, meta_request->feature_ids);
+        aws_s3_meta_request_release(meta_request);
+        aws_file_delete(filepath);
+        aws_string_destroy(filepath);
+    }
+
     aws_s3_tester_clean_up(&tester);
 
     return 0;
@@ -6879,7 +9043,43 @@ static void s_s3_test_user_agent_meta_request_finished_request(
     AWS_ZERO_STRUCT(user_agent_value);
 
     AWS_FATAL_ASSERT(aws_http_headers_get(headers, g_user_agent_header_name, &user_agent_value) == AWS_OP_SUCCESS);
-    AWS_FATAL_ASSERT(aws_byte_cursor_eq(&user_agent_value, &expected_user_agent_value));
+
+    /* The product/platform portion must come first, exactly as before feature IDs were added. */
+    AWS_FATAL_ASSERT(aws_byte_cursor_starts_with(&user_agent_value, &expected_user_agent_value));
+
+    /* Whatever follows is the optional feature IDs section: either nothing (no flags set on
+     * this host/config) or " m/<id>,<id>,...". Which flags appear depends on the host (Aa is set
+     * only on EC2), so parse the section as tokens rather than matching a fixed string. */
+    struct aws_byte_cursor metrics_section = user_agent_value;
+    aws_byte_cursor_advance(&metrics_section, expected_user_agent_value.len);
+
+    bool has_file_path_metric = false;
+    if (metrics_section.len > 0) {
+        const struct aws_byte_cursor metrics_prefix = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL(" m/");
+        AWS_FATAL_ASSERT(aws_byte_cursor_starts_with(&metrics_section, &metrics_prefix));
+        aws_byte_cursor_advance(&metrics_section, metrics_prefix.len);
+        AWS_FATAL_ASSERT(metrics_section.len > 0); /* " m/" with no IDs is malformed */
+
+        const struct aws_byte_cursor file_path_id = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("Ab");
+        struct aws_byte_cursor token;
+        AWS_ZERO_STRUCT(token);
+        while (aws_byte_cursor_next_split(&metrics_section, ',', &token)) {
+            AWS_FATAL_ASSERT(token.len > 0); /* no empty IDs, e.g. "m/AX,,AY" or trailing comma */
+            if (aws_byte_cursor_eq(&token, &file_path_id)) {
+                has_file_path_metric = true;
+            }
+        }
+    }
+
+    /* Ab (file path) must be present if and only if the meta request was given send_filepath or
+     * recv_filepath. Cross-check against the resolved field (recv side) and the FILE_PATH flag the
+     * meta request derived from its options at init (both sides). */
+    bool expect_file_path_metric = (meta_request->feature_ids & AWS_S3_FEATURE_ID_FILE_PATH) != 0;
+    AWS_FATAL_ASSERT(has_file_path_metric == expect_file_path_metric);
+    if (meta_request->recv_filepath != NULL || meta_request->request_body_parallel_stream != NULL) {
+        AWS_FATAL_ASSERT(expect_file_path_metric);
+    }
+
     aws_byte_buf_clean_up(&expected_user_agent_value_buf);
 
     struct aws_s3_meta_request_vtable *original_meta_request_vtable =
@@ -6953,6 +9153,40 @@ static int s_test_s3_auto_ranged_get_sending_user_agent(struct aws_allocator *al
     return 0;
 }
 
+/* Same as the get test above, but downloads via recv_filepath so the request must carry the
+ * Ab (file path) feature ID. The shared finished_request callback asserts on it. */
+AWS_TEST_CASE(test_s3_auto_ranged_get_file_sending_user_agent, s_test_s3_auto_ranged_get_file_sending_user_agent)
+static int s_test_s3_auto_ranged_get_file_sending_user_agent(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    struct aws_s3_client *client = NULL;
+    ASSERT_SUCCESS(s_s3_test_sending_user_agent_create_client(&tester, &client));
+
+    {
+        struct aws_s3_tester_meta_request_options options = {
+            .allocator = allocator,
+            .client = client,
+            .meta_request_type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+            .validate_type = AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_SUCCESS,
+            .get_options =
+                {
+                    .object_path = g_pre_existing_object_1MB,
+                    .file_on_disk = true,
+                },
+        };
+
+        ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &options, NULL));
+    }
+
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+
+    return 0;
+}
+
 AWS_TEST_CASE(test_s3_auto_ranged_put_sending_user_agent, s_test_s3_auto_ranged_put_sending_user_agent)
 static int s_test_s3_auto_ranged_put_sending_user_agent(struct aws_allocator *allocator, void *ctx) {
     (void)ctx;
@@ -6972,6 +9206,40 @@ static int s_test_s3_auto_ranged_put_sending_user_agent(struct aws_allocator *al
             .put_options =
                 {
                     .ensure_multipart = true,
+                },
+        };
+
+        ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &options, NULL));
+    }
+
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+
+    return 0;
+}
+
+/* Same as the put test above, but uploads via send_filepath so the request must carry the
+ * Ab (file path) feature ID. The shared finished_request callback asserts on it. */
+AWS_TEST_CASE(test_s3_auto_ranged_put_file_sending_user_agent, s_test_s3_auto_ranged_put_file_sending_user_agent)
+static int s_test_s3_auto_ranged_put_file_sending_user_agent(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    struct aws_s3_client *client = NULL;
+    ASSERT_SUCCESS(s_s3_test_sending_user_agent_create_client(&tester, &client));
+
+    {
+        struct aws_s3_tester_meta_request_options options = {
+            .allocator = allocator,
+            .client = client,
+            .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+            .validate_type = AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_SUCCESS,
+            .put_options =
+                {
+                    .ensure_multipart = true,
+                    .file_on_disk = true,
                 },
         };
 
@@ -7088,7 +9356,7 @@ static int s_test_s3_range_requests(struct aws_allocator *allocator, void *ctx) 
         // Single byte range (first byte).
         AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("bytes=0-0"),
 
-        // First 8K.  8K < client's 16K part size.
+        // First 8K.  8K < client's 128K part size.
         AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("bytes=0-8191"),
 
         // First 0.5 MB.  0.5 MB < 1 MB test file.
@@ -7132,8 +9400,13 @@ static int s_test_s3_range_requests(struct aws_allocator *allocator, void *ctx) 
         AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("Connection"),
     };
 
+    /* 128K parts still split every multi-part range below (0.5 MB is 4 parts), and the connection cap keeps the
+     * number of concurrent sockets small. With 16K parts and the default 25 connections, macOS CI runners hit
+     * ENOBUFS on send(). */
     struct aws_s3_tester_client_options client_options = {
-        .part_size = 16 * 1024,
+        .part_size = 128 * 1024,
+        .max_active_connections_override = 8,
+        .retry_mode = AWS_S3_RETRY_MODE_ADAPTIVE,
     };
 
     struct aws_s3_client *client = NULL;
@@ -7295,6 +9568,9 @@ static int s_test_s3_range_requests(struct aws_allocator *allocator, void *ctx) 
 
             aws_http_headers_release(verify_range_get_headers);
             aws_byte_buf_clean_up(&verify_range_get_buffer);
+
+            /* Sleep for 1 second to avoid throttling from server */
+            aws_thread_current_sleep(aws_timestamp_convert(1, AWS_TIMESTAMP_SECS, AWS_TIMESTAMP_NANOS, NULL));
         }
     }
 
@@ -7590,6 +9866,34 @@ static int s_test_s3_copy_object_helper(
         false,
         copy_source_uri));
 
+    if (expected_error_code == AWS_ERROR_SUCCESS) {
+        /* Read the copy back; size and status alone do not show it matches the source. */
+        char destination_path[1024];
+        snprintf(destination_path, sizeof(destination_path), "/" PRInSTR, AWS_BYTE_CURSOR_PRI(destination_key));
+        /* Encode like the copy helper did, or the "@" keys 404. */
+        struct aws_byte_cursor unencoded_destination_path = aws_byte_cursor_from_c_str(destination_path);
+        struct aws_byte_buf encoded_destination_path;
+        aws_byte_buf_init(&encoded_destination_path, allocator, sizeof(destination_path));
+        ASSERT_SUCCESS(aws_byte_buf_append_encoding_uri_path(&encoded_destination_path, &unencoded_destination_path));
+        /* Smallest allowed buffer pool: two 2 GiB downloads at the default 1 GiB pool run concurrently in CI and
+         * OOM the TSan job. */
+        struct aws_s3_tester_client_options get_client_options = {
+            .memory_limit_in_bytes = MB_TO_BYTES(256),
+        };
+        struct aws_s3_tester_meta_request_options get_options = {
+            .allocator = allocator,
+            .client_options = &get_client_options,
+            .meta_request_type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+            .validate_type = AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_SUCCESS,
+            .get_options =
+                {
+                    .object_path = aws_byte_cursor_from_buf(&encoded_destination_path),
+                },
+        };
+        ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &get_options, NULL));
+        aws_byte_buf_clean_up(&encoded_destination_path);
+    }
+
     aws_s3_tester_clean_up(&tester);
     aws_byte_buf_clean_up(&encoded_path);
     return AWS_OP_SUCCESS;
@@ -7820,6 +10124,255 @@ static int s_test_s3_copy_source_prefixed_by_slash_multipart(struct aws_allocato
     return AWS_OP_SUCCESS;
 }
 
+/**
+ * Helper: copy object then verify metadata and tags on the destination.
+ * If use_replace: sets REPLACE directives with explicit metadata/tags on the request.
+ * If !use_replace: sets COPY directives (no metadata/tags on request).
+ * expect_metadata: whether HeadObject should have the metadata after copy.
+ */
+static int s_test_s3_copy_object_properties_helper(
+    struct aws_allocator *allocator,
+    struct aws_byte_cursor source_key,
+    struct aws_byte_cursor destination_key,
+    bool use_replace,
+    bool expect_metadata) {
+
+    struct aws_s3_tester tester;
+    AWS_ZERO_STRUCT(tester);
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    struct aws_byte_cursor source_bucket = g_test_bucket_name;
+
+    char endpoint[1024];
+    snprintf(
+        endpoint,
+        sizeof(endpoint),
+        "%.*s.s3.%s.amazonaws.com",
+        (int)source_bucket.len,
+        source_bucket.ptr,
+        g_test_s3_region.ptr);
+
+    char copy_source_value[1024];
+    snprintf(
+        copy_source_value,
+        sizeof(copy_source_value),
+        "%.*s/%.*s",
+        (int)source_bucket.len,
+        source_bucket.ptr,
+        (int)source_key.len,
+        source_key.ptr);
+
+    char destination_path[512];
+    snprintf(destination_path, sizeof(destination_path), "/%.*s", (int)destination_key.len, destination_key.ptr);
+
+    /* Construct CopyObject request */
+    struct aws_http_message *message = aws_http_message_new_request(allocator);
+    ASSERT_NOT_NULL(message);
+    ASSERT_SUCCESS(aws_http_message_set_request_path(message, aws_byte_cursor_from_c_str(destination_path)));
+    ASSERT_SUCCESS(aws_http_message_set_request_method(message, aws_http_method_put));
+
+    struct aws_http_headers *headers = aws_http_message_get_headers(message);
+    ASSERT_SUCCESS(aws_http_headers_add(headers, g_host_header_name, aws_byte_cursor_from_c_str(endpoint)));
+    ASSERT_SUCCESS(aws_http_headers_add(
+        headers, aws_byte_cursor_from_c_str("x-amz-copy-source"), aws_byte_cursor_from_c_str(copy_source_value)));
+
+    if (use_replace) {
+        ASSERT_SUCCESS(aws_http_headers_add(
+            headers, aws_byte_cursor_from_c_str("x-amz-metadata-directive"), aws_byte_cursor_from_c_str("REPLACE")));
+        ASSERT_SUCCESS(aws_http_headers_add(
+            headers, aws_byte_cursor_from_c_str("x-amz-meta-test-key"), aws_byte_cursor_from_c_str("test-value")));
+        ASSERT_SUCCESS(aws_http_headers_add(
+            headers, aws_byte_cursor_from_c_str("Content-Type"), aws_byte_cursor_from_c_str("application/x-replaced")));
+        ASSERT_SUCCESS(aws_http_headers_add(
+            headers, aws_byte_cursor_from_c_str("Content-Disposition"), aws_byte_cursor_from_c_str("attachment")));
+        ASSERT_SUCCESS(aws_http_headers_add(
+            headers, aws_byte_cursor_from_c_str("Content-Language"), aws_byte_cursor_from_c_str("en-US")));
+        ASSERT_SUCCESS(aws_http_headers_add(
+            headers, aws_byte_cursor_from_c_str("Cache-Control"), aws_byte_cursor_from_c_str("max-age=3600")));
+        ASSERT_SUCCESS(aws_http_headers_add(
+            headers, aws_byte_cursor_from_c_str("x-amz-tagging-directive"), aws_byte_cursor_from_c_str("REPLACE")));
+        ASSERT_SUCCESS(aws_http_headers_add(
+            headers, aws_byte_cursor_from_c_str("x-amz-tagging"), aws_byte_cursor_from_c_str("env=test&feature=copy")));
+    } else {
+        ASSERT_SUCCESS(aws_http_headers_add(
+            headers, aws_byte_cursor_from_c_str("x-amz-metadata-directive"), aws_byte_cursor_from_c_str("COPY")));
+        ASSERT_SUCCESS(aws_http_headers_add(
+            headers, aws_byte_cursor_from_c_str("x-amz-tagging-directive"), aws_byte_cursor_from_c_str("COPY")));
+    }
+
+    /* Execute the copy */
+    struct aws_s3_meta_request_test_results copy_results;
+    aws_s3_meta_request_test_results_init(&copy_results, allocator);
+
+    struct aws_s3_tester_meta_request_options options = {
+        .allocator = allocator,
+        .meta_request_type = AWS_S3_META_REQUEST_TYPE_COPY_OBJECT,
+        .message = message,
+        .validate_type = AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_SUCCESS,
+    };
+
+    ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &options, &copy_results));
+    ASSERT_INT_EQUALS(AWS_HTTP_STATUS_CODE_200_OK, copy_results.finished_response_status);
+
+    aws_s3_meta_request_test_results_clean_up(&copy_results);
+    aws_http_message_release(message);
+    aws_s3_tester_clean_up(&tester);
+
+    /* Verify destination metadata via HeadObject */
+    struct aws_s3_tester head_tester;
+    AWS_ZERO_STRUCT(head_tester);
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &head_tester));
+
+    struct aws_http_message *head_message = aws_http_message_new_request(allocator);
+    ASSERT_NOT_NULL(head_message);
+    ASSERT_SUCCESS(aws_http_message_set_request_method(head_message, aws_byte_cursor_from_c_str("HEAD")));
+    ASSERT_SUCCESS(aws_http_message_set_request_path(head_message, aws_byte_cursor_from_c_str(destination_path)));
+    struct aws_http_headers *head_headers = aws_http_message_get_headers(head_message);
+    ASSERT_SUCCESS(aws_http_headers_add(head_headers, g_host_header_name, aws_byte_cursor_from_c_str(endpoint)));
+
+    struct aws_s3_meta_request_test_results head_results;
+    aws_s3_meta_request_test_results_init(&head_results, allocator);
+
+    struct aws_s3_tester_meta_request_options head_options = {
+        .allocator = allocator,
+        .meta_request_type = AWS_S3_META_REQUEST_TYPE_DEFAULT,
+        .message = head_message,
+        .validate_type = AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_SUCCESS,
+        .default_type_options =
+            {
+                .mode = AWS_S3_TESTER_DEFAULT_TYPE_MODE_GET,
+                .operation_name = aws_byte_cursor_from_c_str("HeadObject"),
+            },
+        .get_options = {.skip_pattern_verify = true}, /* HEAD has no body. */
+    };
+
+    ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&head_tester, &head_options, &head_results));
+    ASSERT_INT_EQUALS(AWS_HTTP_STATUS_CODE_200_OK, head_results.finished_response_status);
+
+    if (expect_metadata) {
+        struct aws_byte_cursor meta_value;
+        ASSERT_SUCCESS(aws_http_headers_get(
+            head_results.response_headers, aws_byte_cursor_from_c_str("x-amz-meta-test-key"), &meta_value));
+        ASSERT_TRUE(aws_byte_cursor_eq_c_str(&meta_value, "test-value"));
+
+        struct aws_byte_cursor cache_value;
+        ASSERT_SUCCESS(aws_http_headers_get(
+            head_results.response_headers, aws_byte_cursor_from_c_str("Cache-Control"), &cache_value));
+        ASSERT_TRUE(aws_byte_cursor_eq_c_str(&cache_value, "max-age=3600"));
+
+        struct aws_byte_cursor content_type_value;
+        ASSERT_SUCCESS(aws_http_headers_get(
+            head_results.response_headers, aws_byte_cursor_from_c_str("Content-Type"), &content_type_value));
+        ASSERT_TRUE(aws_byte_cursor_eq_c_str(&content_type_value, "application/x-replaced"));
+    } else {
+        /* Metadata NOT expected (documents MPU path limitation with COPY directive) */
+        struct aws_byte_cursor meta_value;
+        ASSERT_TRUE(
+            aws_http_headers_get(
+                head_results.response_headers, aws_byte_cursor_from_c_str("x-amz-meta-test-key"), &meta_value) !=
+            AWS_OP_SUCCESS);
+    }
+
+    aws_s3_meta_request_test_results_clean_up(&head_results);
+    aws_http_message_release(head_message);
+    aws_s3_tester_clean_up(&head_tester);
+
+    /* Verify tags */
+    if (expect_metadata) {
+        struct aws_s3_tester tag_tester;
+        AWS_ZERO_STRUCT(tag_tester);
+        ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tag_tester));
+
+        struct aws_http_message *tag_message = aws_http_message_new_request(allocator);
+        ASSERT_NOT_NULL(tag_message);
+        ASSERT_SUCCESS(aws_http_message_set_request_method(tag_message, aws_byte_cursor_from_c_str("GET")));
+
+        char tag_path[1536];
+        snprintf(tag_path, sizeof(tag_path), "%s?tagging", destination_path);
+        ASSERT_SUCCESS(aws_http_message_set_request_path(tag_message, aws_byte_cursor_from_c_str(tag_path)));
+
+        struct aws_http_headers *tag_req_headers = aws_http_message_get_headers(tag_message);
+        ASSERT_SUCCESS(aws_http_headers_add(tag_req_headers, g_host_header_name, aws_byte_cursor_from_c_str(endpoint)));
+
+        struct aws_s3_meta_request_test_results tag_results;
+        aws_s3_meta_request_test_results_init(&tag_results, allocator);
+
+        struct aws_s3_tester_meta_request_options tag_options = {
+            .allocator = allocator,
+            .meta_request_type = AWS_S3_META_REQUEST_TYPE_DEFAULT,
+            .message = tag_message,
+            .validate_type = AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_SUCCESS,
+            .default_type_options =
+                {
+                    .mode = AWS_S3_TESTER_DEFAULT_TYPE_MODE_GET,
+                    .operation_name = aws_byte_cursor_from_c_str("GetObjectTagging"),
+                },
+            .get_options = {.skip_pattern_verify = true}, /* The body is the tag set XML. */
+        };
+
+        ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tag_tester, &tag_options, &tag_results));
+        ASSERT_INT_EQUALS(AWS_HTTP_STATUS_CODE_200_OK, tag_results.finished_response_status);
+        /* Body > 100 bytes = contains actual tags (empty TagSet is ~39 bytes) */
+        ASSERT_TRUE(tag_results.received_body_size > 100);
+
+        aws_s3_meta_request_test_results_clean_up(&tag_results);
+        aws_http_message_release(tag_message);
+        aws_s3_tester_clean_up(&tag_tester);
+    }
+
+    return AWS_OP_SUCCESS;
+}
+
+AWS_TEST_CASE(
+    test_s3_copy_object_with_replace_metadata_and_tagging,
+    s_test_s3_copy_object_with_replace_metadata_and_tagging)
+static int s_test_s3_copy_object_with_replace_metadata_and_tagging(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+    /* REPLACE: copy with explicit metadata+tags, verify they arrive on destination */
+    ASSERT_SUCCESS(s_test_s3_copy_object_properties_helper(
+        allocator,
+        aws_byte_cursor_from_c_str("pre-existing-1MB"),
+        aws_byte_cursor_from_c_str("copies/destination_1MB_replace_props"),
+        true /* use_replace */,
+        true /* expect_metadata */));
+
+    /* COPY directive on the result: single-part CopyObject natively handles it */
+    ASSERT_SUCCESS(s_test_s3_copy_object_properties_helper(
+        allocator,
+        aws_byte_cursor_from_c_str("copies/destination_1MB_replace_props"),
+        aws_byte_cursor_from_c_str("copies/destination_1MB_copy_directive"),
+        false /* use_replace */,
+        true /* expect_metadata: single-part handles COPY natively */));
+
+    return AWS_OP_SUCCESS;
+}
+
+AWS_TEST_CASE(
+    test_s3_multipart_copy_object_with_replace_metadata_and_tagging,
+    s_test_s3_multipart_copy_object_with_replace_metadata_and_tagging)
+static int s_test_s3_multipart_copy_object_with_replace_metadata_and_tagging(
+    struct aws_allocator *allocator,
+    void *ctx) {
+    (void)ctx;
+    /* REPLACE: copy with explicit metadata+tags, verify they arrive on destination */
+    ASSERT_SUCCESS(s_test_s3_copy_object_properties_helper(
+        allocator,
+        aws_byte_cursor_from_c_str("pre-existing-2GB"),
+        aws_byte_cursor_from_c_str("copies/destination_2GB_replace_props"),
+        true /* use_replace */,
+        true /* expect_metadata */));
+
+    /* COPY directive on the result: MPU path does NOT copy metadata (known limitation) */
+    ASSERT_SUCCESS(s_test_s3_copy_object_properties_helper(
+        allocator,
+        aws_byte_cursor_from_c_str("copies/destination_2GB_replace_props"),
+        aws_byte_cursor_from_c_str("copies/destination_2GB_copy_directive"),
+        false /* use_replace */,
+        false /* expect_metadata: MPU path does NOT handle COPY directive */));
+
+    return AWS_OP_SUCCESS;
+}
+
 static int s_s3_get_object_mrap_helper(struct aws_allocator *allocator, bool multipart) {
     struct aws_s3_tester tester;
     AWS_ZERO_STRUCT(tester);
@@ -7851,6 +10404,8 @@ static int s_s3_get_object_mrap_helper(struct aws_allocator *allocator, bool mul
         .get_options =
             {
                 .object_path = g_pre_existing_object_1MB,
+                /* The MRAP buckets are not managed by test_helper.py. */
+                .skip_pattern_verify = true,
             },
     };
 
@@ -7909,10 +10464,12 @@ static int s_s3_put_object_mrap_helper(struct aws_allocator *allocator, bool mul
         .client = client,
         .mrap_test = true,
         .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .checksum_algorithm = AWS_SCA_CRC64NVME,
         .validate_type = AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_SUCCESS,
         .put_options =
             {
                 .object_size_mb = multipart ? 10 : 1,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
             },
     };
 
@@ -8002,7 +10559,7 @@ struct put_object_pause_resume_test_data {
     /* the offset where upload should be paused */
     struct aws_atomic_var request_pause_offset;
 
-    struct aws_atomic_var pause_requested;
+    struct aws_atomic_var async_pause_requested;
 
     struct aws_atomic_var pause_result;
 
@@ -8075,7 +10632,7 @@ static void s_meta_request_finished_request_patched_for_pause_resume_tests(
             /* offset of the upload at which we should pause was reached. let's pause the upload */
             /* if the meta request has already been paused previously, do nothing. */
             size_t expected = false;
-            bool request_pause = aws_atomic_compare_exchange_int(&test_data->pause_requested, &expected, true);
+            bool request_pause = aws_atomic_compare_exchange_int(&test_data->async_pause_requested, &expected, true);
             if (request_pause) {
                 struct aws_s3_meta_request_resume_token *resume_token = NULL;
                 int pause_result = aws_s3_meta_request_pause(meta_request, &resume_token);
@@ -8320,6 +10877,8 @@ static int s_test_s3_put_pause_resume_helper(
             .get_options =
                 {
                     .object_path = destination_key,
+                    /* Uploaded from aws_s3_test_input_stream; the body callback checks the bytes. */
+                    .skip_pattern_verify = true,
                 },
         };
 
@@ -8339,7 +10898,10 @@ static int s_test_s3_put_pause_resume_happy_path(struct aws_allocator *allocator
     AWS_ZERO_STRUCT(tester);
     ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
 
-    struct aws_byte_cursor destination_key = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("/upload/test_pause_resume.txt");
+    struct aws_byte_buf destination_key_buf;
+    ASSERT_SUCCESS(aws_s3_tester_upload_file_path_init(
+        allocator, &destination_key_buf, aws_byte_cursor_from_c_str("/test_pause_resume.txt")));
+    struct aws_byte_cursor destination_key = aws_byte_cursor_from_buf(&destination_key_buf);
 
     struct put_object_pause_resume_test_data test_data;
     AWS_ZERO_STRUCT(test_data);
@@ -8347,7 +10909,7 @@ static int s_test_s3_put_pause_resume_happy_path(struct aws_allocator *allocator
     /* initialize the atomic members */
     aws_atomic_init_int(&test_data.total_bytes_uploaded, 0);
     aws_atomic_init_int(&test_data.request_pause_offset, 0);
-    aws_atomic_init_int(&test_data.pause_requested, false);
+    aws_atomic_init_int(&test_data.async_pause_requested, false);
     aws_atomic_init_int(&test_data.pause_result, 0);
     aws_atomic_init_ptr(&test_data.persistable_state_ptr, NULL);
 
@@ -8404,6 +10966,7 @@ static int s_test_s3_put_pause_resume_happy_path(struct aws_allocator *allocator
 
     aws_s3_meta_request_resume_token_release(persistable_state);
     aws_input_stream_destroy(resume_upload_stream);
+    aws_byte_buf_clean_up(&destination_key_buf);
     aws_s3_tester_clean_up(&tester);
 
     return AWS_OP_SUCCESS;
@@ -8415,8 +10978,10 @@ static int s_test_s3_put_pause_resume_all_parts_done(struct aws_allocator *alloc
     AWS_ZERO_STRUCT(tester);
     ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
 
-    struct aws_byte_cursor destination_key =
-        AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("/upload/test_pause_resume_all_parts_done.txt");
+    struct aws_byte_buf destination_key_buf;
+    ASSERT_SUCCESS(aws_s3_tester_upload_file_path_init(
+        allocator, &destination_key_buf, aws_byte_cursor_from_c_str("/test_pause_resume_all_parts_done.txt")));
+    struct aws_byte_cursor destination_key = aws_byte_cursor_from_buf(&destination_key_buf);
 
     struct put_object_pause_resume_test_data test_data;
     AWS_ZERO_STRUCT(test_data);
@@ -8424,7 +10989,7 @@ static int s_test_s3_put_pause_resume_all_parts_done(struct aws_allocator *alloc
     /* initialize the atomic members */
     aws_atomic_init_int(&test_data.total_bytes_uploaded, 0);
     aws_atomic_init_int(&test_data.request_pause_offset, 0);
-    aws_atomic_init_int(&test_data.pause_requested, false);
+    aws_atomic_init_int(&test_data.async_pause_requested, false);
     aws_atomic_init_int(&test_data.pause_result, 0);
     aws_atomic_init_ptr(&test_data.persistable_state_ptr, NULL);
 
@@ -8483,6 +11048,7 @@ static int s_test_s3_put_pause_resume_all_parts_done(struct aws_allocator *alloc
 
     aws_s3_meta_request_resume_token_release(persistable_state);
     aws_input_stream_destroy(resume_upload_stream);
+    aws_byte_buf_clean_up(&destination_key_buf);
     aws_s3_tester_clean_up(&tester);
 
     return AWS_OP_SUCCESS;
@@ -8494,8 +11060,10 @@ static int s_test_s3_put_pause_resume_invalid_resume_data(struct aws_allocator *
     AWS_ZERO_STRUCT(tester);
     ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
 
-    struct aws_byte_cursor destination_key =
-        AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("/upload/test_pause_resume_resume_data.txt");
+    struct aws_byte_buf destination_key_buf;
+    ASSERT_SUCCESS(aws_s3_tester_upload_file_path_init(
+        allocator, &destination_key_buf, aws_byte_cursor_from_c_str("/test_pause_resume_resume_data.txt")));
+    struct aws_byte_cursor destination_key = aws_byte_cursor_from_buf(&destination_key_buf);
 
     struct put_object_pause_resume_test_data test_data;
     AWS_ZERO_STRUCT(test_data);
@@ -8503,7 +11071,7 @@ static int s_test_s3_put_pause_resume_invalid_resume_data(struct aws_allocator *
     /* initialize the atomic members */
     aws_atomic_init_int(&test_data.total_bytes_uploaded, 0);
     aws_atomic_init_int(&test_data.request_pause_offset, 0);
-    aws_atomic_init_int(&test_data.pause_requested, false);
+    aws_atomic_init_int(&test_data.async_pause_requested, false);
     aws_atomic_init_int(&test_data.pause_result, 0);
     aws_atomic_init_ptr(&test_data.persistable_state_ptr, NULL);
 
@@ -8561,6 +11129,7 @@ static int s_test_s3_put_pause_resume_invalid_resume_data(struct aws_allocator *
 
     aws_s3_meta_request_resume_token_release(persistable_state);
     aws_input_stream_destroy(resume_upload_stream);
+    aws_byte_buf_clean_up(&destination_key_buf);
     aws_s3_tester_clean_up(&tester);
 
     return AWS_OP_SUCCESS;
@@ -8572,8 +11141,10 @@ static int s_test_s3_put_pause_resume_invalid_resume_stream(struct aws_allocator
     AWS_ZERO_STRUCT(tester);
     ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
 
-    struct aws_byte_cursor destination_key =
-        AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("/upload/test_pause_resume_bad_resume_stream.txt");
+    struct aws_byte_buf destination_key_buf;
+    ASSERT_SUCCESS(aws_s3_tester_upload_file_path_init(
+        allocator, &destination_key_buf, aws_byte_cursor_from_c_str("/test_pause_resume_bad_resume_stream.txt")));
+    struct aws_byte_cursor destination_key = aws_byte_cursor_from_buf(&destination_key_buf);
 
     struct put_object_pause_resume_test_data test_data;
     AWS_ZERO_STRUCT(test_data);
@@ -8581,7 +11152,7 @@ static int s_test_s3_put_pause_resume_invalid_resume_stream(struct aws_allocator
     /* initialize the atomic members */
     aws_atomic_init_int(&test_data.total_bytes_uploaded, 0);
     aws_atomic_init_int(&test_data.request_pause_offset, 0);
-    aws_atomic_init_int(&test_data.pause_requested, false);
+    aws_atomic_init_int(&test_data.async_pause_requested, false);
     aws_atomic_init_int(&test_data.pause_result, 0);
     aws_atomic_init_ptr(&test_data.persistable_state_ptr, NULL);
 
@@ -8644,6 +11215,7 @@ static int s_test_s3_put_pause_resume_invalid_resume_stream(struct aws_allocator
 
     aws_s3_meta_request_resume_token_release(persistable_state);
     aws_input_stream_release(resume_upload_stream);
+    aws_byte_buf_clean_up(&destination_key_buf);
     aws_s3_tester_clean_up(&tester);
 
     return AWS_OP_SUCCESS;
@@ -8655,8 +11227,10 @@ static int s_test_s3_put_pause_resume_invalid_content_length(struct aws_allocato
     AWS_ZERO_STRUCT(tester);
     ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
 
-    struct aws_byte_cursor destination_key =
-        AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("/upload/test_pause_resume_bad_resume_stream.txt");
+    struct aws_byte_buf destination_key_buf;
+    ASSERT_SUCCESS(aws_s3_tester_upload_file_path_init(
+        allocator, &destination_key_buf, aws_byte_cursor_from_c_str("/test_pause_resume_bad_resume_stream.txt")));
+    struct aws_byte_cursor destination_key = aws_byte_cursor_from_buf(&destination_key_buf);
 
     struct put_object_pause_resume_test_data test_data;
     AWS_ZERO_STRUCT(test_data);
@@ -8664,7 +11238,7 @@ static int s_test_s3_put_pause_resume_invalid_content_length(struct aws_allocato
     /* initialize the atomic members */
     aws_atomic_init_int(&test_data.total_bytes_uploaded, 0);
     aws_atomic_init_int(&test_data.request_pause_offset, 0);
-    aws_atomic_init_int(&test_data.pause_requested, false);
+    aws_atomic_init_int(&test_data.async_pause_requested, false);
     aws_atomic_init_int(&test_data.pause_result, 0);
     aws_atomic_init_ptr(&test_data.persistable_state_ptr, NULL);
 
@@ -8723,8 +11297,276 @@ static int s_test_s3_put_pause_resume_invalid_content_length(struct aws_allocato
 
     aws_s3_meta_request_resume_token_release(persistable_state);
     aws_input_stream_release(resume_upload_stream);
+    aws_byte_buf_clean_up(&destination_key_buf);
     aws_s3_tester_clean_up(&tester);
 
+    return AWS_OP_SUCCESS;
+}
+
+/*******************************************************************************
+ * Async pause/resume tests
+ ******************************************************************************/
+
+/* Shared test state for async pause tests */
+struct async_pause_resume_test_data {
+    struct aws_mutex mutex;
+    struct aws_condition_variable c_var;
+
+    bool execution_completed;
+    bool pause_callback_invoked;
+    struct aws_s3_meta_request_resume_token *resume_token;
+    int pause_error_code;
+    int meta_request_error_code;
+    int response_status_code;
+
+    /* Atomics for the patched finished_request */
+    struct aws_atomic_var parts_completed;
+    struct aws_atomic_var pause_after_n_parts;
+    struct aws_atomic_var pause_initiated;
+};
+
+static void s_async_pause_meta_request_finish(
+    struct aws_s3_meta_request *meta_request,
+    const struct aws_s3_meta_request_result *meta_request_result,
+    void *user_data) {
+    (void)meta_request;
+    struct aws_s3_tester *tester = user_data;
+    struct async_pause_resume_test_data *test_data = tester->user_data;
+
+    if (meta_request_result->error_response_body != NULL && meta_request_result->error_response_body->len > 0) {
+        AWS_LOGF_ERROR(
+            AWS_LS_S3_GENERAL,
+            "Response error body: %.*s",
+            (int)meta_request_result->error_response_body->len,
+            meta_request_result->error_response_body->buffer);
+    }
+
+    aws_mutex_lock(&test_data->mutex);
+    test_data->meta_request_error_code = meta_request_result->error_code;
+    test_data->response_status_code = meta_request_result->response_status;
+    test_data->execution_completed = true;
+    aws_mutex_unlock(&test_data->mutex);
+    aws_condition_variable_notify_one(&test_data->c_var);
+}
+
+static bool s_async_pause_completion_predicate(void *arg) {
+    struct async_pause_resume_test_data *test_data = arg;
+    return test_data->execution_completed;
+}
+
+static void s_async_pause_complete_callback(
+    struct aws_s3_meta_request *meta_request,
+    struct aws_s3_meta_request_resume_token *resume_token,
+    int error_code,
+    void *user_data) {
+    (void)meta_request;
+    struct async_pause_resume_test_data *test_data = user_data;
+
+    aws_mutex_lock(&test_data->mutex);
+    test_data->pause_callback_invoked = true;
+    test_data->pause_error_code = error_code;
+    if (resume_token != NULL) {
+        test_data->resume_token =
+            aws_s3_meta_request_resume_token_acquire((struct aws_s3_meta_request_resume_token *)resume_token);
+    }
+    aws_mutex_unlock(&test_data->mutex);
+}
+
+/* Patched finished_request for PUT async pause: triggers pause_async after N parts */
+static void s_put_async_pause_finished_request(
+    struct aws_s3_meta_request *meta_request,
+    struct aws_s3_request *request,
+    int error_code) {
+    struct aws_s3_tester *tester = meta_request->user_data;
+    struct async_pause_resume_test_data *test_data = tester->user_data;
+
+    if ((error_code == AWS_ERROR_SUCCESS) && (meta_request->type == AWS_S3_META_REQUEST_TYPE_PUT_OBJECT) &&
+        (request->request_tag == AWS_S3_AUTO_RANGED_PUT_REQUEST_TAG_PART) && !request->is_noop) {
+
+        size_t completed = (size_t)aws_atomic_fetch_add(&test_data->parts_completed, 1) + 1;
+        size_t pause_threshold = aws_atomic_load_int(&test_data->pause_after_n_parts);
+
+        if (completed >= pause_threshold) {
+            size_t expected = false;
+            if (aws_atomic_compare_exchange_int(&test_data->pause_initiated, &expected, true)) {
+                aws_s3_meta_request_pause_async(meta_request, s_async_pause_complete_callback, test_data);
+            }
+        }
+    }
+
+    struct aws_s3_meta_request_vtable *original =
+        aws_s3_tester_get_meta_request_vtable_patch(tester, 0)->original_vtable;
+    original->finished_request(meta_request, request, error_code);
+}
+
+static struct aws_s3_meta_request *s_meta_request_factory_put_async_pause(
+    struct aws_s3_client *client,
+    const struct aws_s3_meta_request_options *options) {
+    struct aws_s3_tester *tester = client->shutdown_callback_user_data;
+    struct aws_s3_client_vtable *original_client_vtable =
+        aws_s3_tester_get_client_vtable_patch(tester, 0)->original_vtable;
+    struct aws_s3_meta_request *meta_request = original_client_vtable->meta_request_factory(client, options);
+    struct aws_s3_meta_request_vtable *patched = aws_s3_tester_patch_meta_request_vtable(tester, meta_request, NULL);
+    patched->finished_request = s_put_async_pause_finished_request;
+    return meta_request;
+}
+
+static void s_async_pause_test_data_init(struct async_pause_resume_test_data *test_data) {
+    AWS_ZERO_STRUCT(*test_data);
+    test_data->c_var = (struct aws_condition_variable)AWS_CONDITION_VARIABLE_INIT;
+    aws_mutex_init(&test_data->mutex);
+    aws_atomic_init_int(&test_data->parts_completed, 0);
+    aws_atomic_init_int(&test_data->pause_after_n_parts, 0);
+    aws_atomic_init_int(&test_data->pause_initiated, false);
+}
+
+static void s_async_pause_test_data_clean_up(struct async_pause_resume_test_data *test_data) {
+    aws_s3_meta_request_resume_token_release(test_data->resume_token);
+    aws_mutex_clean_up(&test_data->mutex);
+}
+
+AWS_TEST_CASE(test_s3_put_pause_resume_async_happy_path, s_test_s3_put_pause_resume_async_happy_path)
+static int s_test_s3_put_pause_resume_async_happy_path(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+    struct aws_s3_tester tester;
+    AWS_ZERO_STRUCT(tester);
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    struct async_pause_resume_test_data test_data;
+    s_async_pause_test_data_init(&test_data);
+    aws_atomic_store_int(&test_data.pause_after_n_parts, 1); /* pause after 1st part completes */
+    tester.user_data = &test_data;
+
+    struct aws_byte_buf destination_key_buf;
+    ASSERT_SUCCESS(aws_s3_tester_upload_file_path_init(
+        allocator, &destination_key_buf, aws_byte_cursor_from_c_str("/test_put_async_pause_resume.txt")));
+    struct aws_byte_cursor destination_key = aws_byte_cursor_from_buf(&destination_key_buf);
+
+    /* --- Pause leg --- */
+    struct aws_s3_client_config client_config;
+    AWS_ZERO_STRUCT(client_config);
+    client_config.max_active_connections_override = 1;
+    ASSERT_SUCCESS(aws_s3_tester_bind_client(
+        &tester, &client_config, AWS_S3_TESTER_BIND_CLIENT_REGION | AWS_S3_TESTER_BIND_CLIENT_SIGNING));
+    struct aws_s3_client *client = aws_s3_client_new(allocator, &client_config);
+
+    struct aws_s3_client_vtable *patched_client_vtable = aws_s3_tester_patch_client_vtable(&tester, client, NULL);
+    patched_client_vtable->meta_request_factory = s_meta_request_factory_put_async_pause;
+    size_t async_pause_upload_size = 128 * 1024 * 1024; /* 128 MiB */
+
+    struct aws_input_stream *upload_stream = aws_s3_test_input_stream_new(allocator, async_pause_upload_size);
+    int64_t content_length = async_pause_upload_size;
+
+    struct aws_byte_cursor host = g_test_bucket_name;
+    char endpoint[1024];
+    snprintf(endpoint, sizeof(endpoint), "%.*s.s3.%s.amazonaws.com", (int)host.len, host.ptr, g_test_s3_region.ptr);
+    struct aws_http_message *message = s_put_object_request_new(
+        allocator, destination_key, aws_byte_cursor_from_c_str(endpoint), upload_stream, content_length);
+
+    struct aws_s3_checksum_config checksum_config = {
+        .checksum_algorithm = AWS_SCA_CRC32,
+        .location = AWS_SCL_TRAILER,
+    };
+    struct aws_s3_meta_request_options options = {
+        .user_data = &tester,
+        .finish_callback = s_async_pause_meta_request_finish,
+        .message = message,
+        .type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .checksum_config = &checksum_config,
+    };
+
+    struct aws_s3_meta_request *meta_request = aws_s3_client_make_meta_request(client, &options);
+    ASSERT_NOT_NULL(meta_request);
+
+    /* Wait for paused finish */
+    aws_mutex_lock(&test_data.mutex);
+    aws_condition_variable_wait_pred(
+        &test_data.c_var, &test_data.mutex, s_async_pause_completion_predicate, &test_data);
+    aws_mutex_unlock(&test_data.mutex);
+
+    ASSERT_INT_EQUALS(AWS_ERROR_S3_PAUSED, test_data.meta_request_error_code);
+    ASSERT_TRUE(test_data.pause_callback_invoked);
+    ASSERT_INT_EQUALS(AWS_ERROR_SUCCESS, test_data.pause_error_code);
+    ASSERT_NOT_NULL(test_data.resume_token);
+
+    /* Verify the token has a valid upload_id */
+    struct aws_byte_cursor upload_id = aws_s3_meta_request_resume_token_upload_id(test_data.resume_token);
+    ASSERT_TRUE(upload_id.len > 0);
+
+    aws_s3_meta_request_release(meta_request);
+    aws_http_message_destroy(message);
+    aws_input_stream_destroy(upload_stream);
+    client = aws_s3_client_release(client);
+    aws_s3_tester_wait_for_client_shutdown(&tester);
+    tester.bound_to_client = false;
+
+    /* --- Resume leg --- */
+    struct async_pause_resume_test_data resume_data;
+    s_async_pause_test_data_init(&resume_data);
+    aws_atomic_store_int(&resume_data.pause_after_n_parts, SIZE_MAX); /* don't pause on resume */
+    tester.user_data = &resume_data;
+
+    AWS_ZERO_STRUCT(client_config);
+    ASSERT_SUCCESS(aws_s3_tester_bind_client(
+        &tester, &client_config, AWS_S3_TESTER_BIND_CLIENT_REGION | AWS_S3_TESTER_BIND_CLIENT_SIGNING));
+    client = aws_s3_client_new(allocator, &client_config);
+
+    patched_client_vtable = aws_s3_tester_patch_client_vtable(&tester, client, NULL);
+    patched_client_vtable->meta_request_factory = s_meta_request_factory_put_async_pause;
+
+    upload_stream = aws_s3_test_input_stream_new(allocator, async_pause_upload_size);
+    message = s_put_object_request_new(
+        allocator, destination_key, aws_byte_cursor_from_c_str(endpoint), upload_stream, content_length);
+
+    struct aws_s3_meta_request_options resume_options = {
+        .user_data = &tester,
+        .finish_callback = s_async_pause_meta_request_finish,
+        .message = message,
+        .type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .checksum_config = &checksum_config,
+        .resume_token = test_data.resume_token,
+    };
+
+    meta_request = aws_s3_client_make_meta_request(client, &resume_options);
+    ASSERT_NOT_NULL(meta_request);
+
+    aws_mutex_lock(&resume_data.mutex);
+    aws_condition_variable_wait_pred(
+        &resume_data.c_var, &resume_data.mutex, s_async_pause_completion_predicate, &resume_data);
+    aws_mutex_unlock(&resume_data.mutex);
+
+    ASSERT_INT_EQUALS(AWS_ERROR_SUCCESS, resume_data.meta_request_error_code);
+    ASSERT_INT_EQUALS(AWS_HTTP_STATUS_CODE_200_OK, resume_data.response_status_code);
+
+    aws_s3_meta_request_release(meta_request);
+    aws_http_message_destroy(message);
+    aws_input_stream_destroy(upload_stream);
+    client = aws_s3_client_release(client);
+    aws_s3_tester_wait_for_client_shutdown(&tester);
+    tester.bound_to_client = false;
+
+    /* Verify the uploaded object by downloading and checking content */
+    struct aws_s3_tester_meta_request_options get_options = {
+        .allocator = allocator,
+        .meta_request_type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+        .validate_type = AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_SUCCESS,
+        .body_callback = s_pause_resume_receive_body_callback,
+        .get_options =
+            {
+                .object_path = destination_key,
+                /* Uploaded from aws_s3_test_input_stream; the body callback checks the bytes. */
+                .skip_pattern_verify = true,
+            },
+    };
+    struct aws_s3_meta_request_test_results get_results;
+    aws_s3_meta_request_test_results_init(&get_results, allocator);
+    ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &get_options, &get_results));
+    aws_s3_meta_request_test_results_clean_up(&get_results);
+
+    s_async_pause_test_data_clean_up(&test_data);
+    s_async_pause_test_data_clean_up(&resume_data);
+    aws_byte_buf_clean_up(&destination_key_buf);
+    aws_s3_tester_clean_up(&tester);
     return AWS_OP_SUCCESS;
 }
 
@@ -8735,14 +11577,19 @@ static int s_test_s3_upload_review(struct aws_allocator *allocator, void *ctx) {
     struct aws_s3_meta_request_test_results test_results;
     aws_s3_meta_request_test_results_init(&test_results, allocator);
 
+    struct aws_byte_buf object_path_buf;
+    ASSERT_SUCCESS(aws_s3_tester_upload_file_path_init(
+        allocator, &object_path_buf, aws_byte_cursor_from_c_str("/review_10MB_CRC32.txt")));
+
     struct aws_s3_tester_meta_request_options put_options = {
         .allocator = allocator,
         .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
         .checksum_algorithm = AWS_SCA_CRC32,
         .put_options =
             {
-                .object_path_override = aws_byte_cursor_from_c_str("/upload/review_10MB_CRC32.txt"),
+                .object_path_override = aws_byte_cursor_from_buf(&object_path_buf),
                 .object_size_mb = 10,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
             },
     };
 
@@ -8758,6 +11605,208 @@ static int s_test_s3_upload_review(struct aws_allocator *allocator, void *ctx) {
     ASSERT_STR_EQUALS("9J8ZNA==", aws_string_c_str(test_results.upload_review.part_checksums_array[0]));
     ASSERT_STR_EQUALS("BNjxzQ==", aws_string_c_str(test_results.upload_review.part_checksums_array[1]));
 
+    aws_byte_buf_clean_up(&object_path_buf);
+    aws_s3_meta_request_test_results_clean_up(&test_results);
+    return 0;
+}
+
+/*
+ * Make sure that upload reads data in sequential order.
+ * Specifically this tests a case of mem pool hitting allocation limit for regular sized part,
+ * but still having enough mem for last part. for this case mem pool should not allocate last part
+ * until all regular parts are done. i.e. ordering should be fifo.
+ */
+AWS_TEST_CASE(test_s3_upload_in_order_review, s_test_s3_upload_in_order_review)
+static int s_test_s3_upload_in_order_review(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+    struct aws_s3_meta_request_test_results test_results;
+    aws_s3_meta_request_test_results_init(&test_results, allocator);
+
+    struct aws_s3_tester_client_options client_options = {
+        .part_size = MB_TO_BYTES(125),
+        .memory_limit_in_bytes = MB_TO_BYTES(512),
+    };
+
+    struct aws_byte_buf object_path_buf;
+    ASSERT_SUCCESS(aws_s3_tester_upload_file_path_init(
+        allocator, &object_path_buf, aws_byte_cursor_from_c_str("/review_540MB_CRC32.txt")));
+
+    struct aws_s3_tester_meta_request_options put_options = {
+        .allocator = allocator,
+        .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .checksum_algorithm = AWS_SCA_CRC32,
+        .client_options = &client_options,
+        .put_options =
+            {
+                .object_path_override = aws_byte_cursor_from_buf(&object_path_buf),
+                .object_size_mb = 540,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
+            },
+    };
+
+    ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(NULL, &put_options, &test_results));
+
+    /* The tester always registers an upload_review_callback.
+     * Check that it got what we expect */
+    ASSERT_UINT_EQUALS(1, test_results.upload_review.invoked_count);
+    ASSERT_UINT_EQUALS(5, test_results.upload_review.part_count);
+    ASSERT_UINT_EQUALS(MB_TO_BYTES(125), test_results.upload_review.part_sizes_array[0]);
+    ASSERT_UINT_EQUALS(MB_TO_BYTES(125), test_results.upload_review.part_sizes_array[1]);
+    ASSERT_UINT_EQUALS(MB_TO_BYTES(125), test_results.upload_review.part_sizes_array[2]);
+    ASSERT_UINT_EQUALS(MB_TO_BYTES(125), test_results.upload_review.part_sizes_array[3]);
+    ASSERT_UINT_EQUALS(MB_TO_BYTES(40), test_results.upload_review.part_sizes_array[4]);
+    ASSERT_INT_EQUALS(AWS_SCA_CRC32, test_results.upload_review.checksum_algorithm);
+    ASSERT_STR_EQUALS("E/DtDw==", aws_string_c_str(test_results.upload_review.part_checksums_array[0]));
+    ASSERT_STR_EQUALS("lRL/Yg==", aws_string_c_str(test_results.upload_review.part_checksums_array[1]));
+    ASSERT_STR_EQUALS("1WXPAg==", aws_string_c_str(test_results.upload_review.part_checksums_array[2]));
+    ASSERT_STR_EQUALS("lsmwWw==", aws_string_c_str(test_results.upload_review.part_checksums_array[3]));
+    ASSERT_STR_EQUALS("KCT+7w==", aws_string_c_str(test_results.upload_review.part_checksums_array[4]));
+
+    aws_byte_buf_clean_up(&object_path_buf);
+    aws_s3_meta_request_test_results_clean_up(&test_results);
+    return 0;
+}
+
+struct aws_byte_buf s_manual_ticket_claim(struct aws_s3_buffer_ticket *ticket) {
+    return aws_byte_buf_from_empty_array((uint8_t *)ticket->impl, MB_TO_BYTES(8));
+}
+
+struct aws_s3_buffer_ticket_vtable s_manual_ticket_vtable = {
+    .claim = s_manual_ticket_claim,
+};
+
+struct s_manual_pool_impl {
+    struct aws_allocator *allocator;
+
+    struct aws_future_s3_buffer_ticket *futures[10];
+    struct aws_s3_buffer_ticket tickets[10];
+    size_t futures_count;
+
+    uint8_t buffers[10][8 * 1024 * 1024];
+};
+
+static void s_aws_ticket_wrapper_destroy(void *data) {
+    (void)data;
+}
+
+static struct aws_future_s3_buffer_ticket *s_manual_pool_reserve(
+    struct aws_s3_buffer_pool *pool,
+    struct aws_s3_buffer_pool_reserve_meta meta) {
+    (void)meta;
+
+    struct s_manual_pool_impl *pool_impl = (struct s_manual_pool_impl *)pool->impl;
+
+    struct aws_future_s3_buffer_ticket *future = aws_future_s3_buffer_ticket_new(pool_impl->allocator);
+    aws_future_s3_buffer_ticket_acquire(future);
+    pool_impl->futures[pool_impl->futures_count] = future;
+
+    pool_impl->futures_count++;
+
+    if (pool_impl->futures_count == 5) {
+        for (size_t i = pool_impl->futures_count; i > 0; i--) {
+            struct aws_s3_buffer_ticket *ticket = &pool_impl->tickets[i - 1];
+            pool_impl->tickets[i - 1].impl = pool_impl->buffers[i - 1];
+            pool_impl->tickets[i - 1].vtable = &s_manual_ticket_vtable;
+            aws_ref_count_init(
+                &pool_impl->tickets[i - 1].ref_count,
+                &pool_impl->tickets[i - 1],
+                (aws_simple_completion_callback *)s_aws_ticket_wrapper_destroy);
+
+            aws_future_s3_buffer_ticket_set_result_by_move(pool_impl->futures[i - 1], &ticket);
+        }
+    }
+
+    return future;
+}
+
+static void s_manual_pool_trim(struct aws_s3_buffer_pool *pool) {
+    (void)pool;
+}
+
+static struct aws_s3_buffer_pool_vtable s_manual_pool_vtable = {
+    .reserve = s_manual_pool_reserve,
+    .trim = s_manual_pool_trim,
+};
+
+static void s_manual_pool_destroy(void *data) {
+    struct aws_s3_buffer_pool *buffer_pool = data;
+    struct s_manual_pool_impl *pool_impl = (struct s_manual_pool_impl *)buffer_pool->impl;
+
+    for (size_t i = 0; i < 10; ++i) {
+        if (pool_impl->futures[i]) {
+            aws_future_s3_buffer_ticket_release(pool_impl->futures[i]);
+        }
+    }
+
+    aws_mem_release(pool_impl->allocator, buffer_pool);
+    aws_mem_release(pool_impl->allocator, pool_impl);
+}
+
+struct aws_s3_buffer_pool *s_manual_pool_fn(
+    struct aws_allocator *allocator,
+    struct aws_s3_buffer_pool_config config,
+    void *user_data) {
+    (void)config;
+    (void)user_data;
+    struct s_manual_pool_impl *pool_impl = aws_mem_calloc(allocator, 1, sizeof(struct s_manual_pool_impl));
+    struct aws_s3_buffer_pool *pool = aws_mem_calloc(allocator, 1, sizeof(struct aws_s3_buffer_pool));
+
+    pool_impl->allocator = allocator;
+
+    pool->impl = pool_impl;
+    pool->vtable = &s_manual_pool_vtable;
+
+    aws_ref_count_init(&pool->ref_count, pool, s_manual_pool_destroy);
+
+    return pool;
+}
+
+/* Custom buffer tool test that will put first 5 buffer pool reservations into pending and then
+    complete all of them in reverse order. */
+AWS_TEST_CASE(test_s3_upload_out_of_order_review, s_test_s3_upload_out_of_order_review)
+static int s_test_s3_upload_out_of_order_review(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+    struct aws_s3_meta_request_test_results test_results;
+    aws_s3_meta_request_test_results_init(&test_results, allocator);
+
+    struct aws_s3_tester_client_options client_options = {.buffer_pool_factory_fn = s_manual_pool_fn};
+
+    struct aws_byte_buf object_path_buf;
+    ASSERT_SUCCESS(aws_s3_tester_upload_file_path_init(
+        allocator, &object_path_buf, aws_byte_cursor_from_c_str("/review_16MB_CRC32.txt")));
+
+    struct aws_s3_tester_meta_request_options put_options = {
+        .allocator = allocator,
+        .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .checksum_algorithm = AWS_SCA_CRC32,
+        .client_options = &client_options,
+        .put_options =
+            {
+                .object_path_override = aws_byte_cursor_from_buf(&object_path_buf),
+                .object_size_mb = 39,
+                .full_object_checksum = AWS_TEST_FOC_HEADER,
+            },
+    };
+
+    ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(NULL, &put_options, &test_results));
+
+    /* The tester always registers an upload_review_callback.
+     * Check that it got what we expect */
+    ASSERT_UINT_EQUALS(1, test_results.upload_review.invoked_count);
+    ASSERT_UINT_EQUALS(5, test_results.upload_review.part_count);
+    ASSERT_UINT_EQUALS(MB_TO_BYTES(8), test_results.upload_review.part_sizes_array[0]);
+    ASSERT_UINT_EQUALS(MB_TO_BYTES(8), test_results.upload_review.part_sizes_array[1]);
+    ASSERT_UINT_EQUALS(MB_TO_BYTES(8), test_results.upload_review.part_sizes_array[2]);
+    ASSERT_UINT_EQUALS(MB_TO_BYTES(8), test_results.upload_review.part_sizes_array[3]);
+    ASSERT_UINT_EQUALS(MB_TO_BYTES(7), test_results.upload_review.part_sizes_array[4]);
+    ASSERT_INT_EQUALS(AWS_SCA_CRC32, test_results.upload_review.checksum_algorithm);
+    ASSERT_STR_EQUALS("9J8ZNA==", aws_string_c_str(test_results.upload_review.part_checksums_array[0]));
+    ASSERT_STR_EQUALS("KtQF9Q==", aws_string_c_str(test_results.upload_review.part_checksums_array[1]));
+    ASSERT_STR_EQUALS("yagJog==", aws_string_c_str(test_results.upload_review.part_checksums_array[2]));
+    ASSERT_STR_EQUALS("a5Y5pw==", aws_string_c_str(test_results.upload_review.part_checksums_array[3]));
+    ASSERT_STR_EQUALS("XkcCkw==", aws_string_c_str(test_results.upload_review.part_checksums_array[4]));
+
+    aws_byte_buf_clean_up(&object_path_buf);
     aws_s3_meta_request_test_results_clean_up(&test_results);
     return 0;
 }
@@ -8769,13 +11818,17 @@ static int s_test_s3_upload_review_no_content_length(struct aws_allocator *alloc
     struct aws_s3_meta_request_test_results test_results;
     aws_s3_meta_request_test_results_init(&test_results, allocator);
 
+    struct aws_byte_buf object_path_buf;
+    ASSERT_SUCCESS(aws_s3_tester_upload_file_path_init(
+        allocator, &object_path_buf, aws_byte_cursor_from_c_str("/review_1MB_CRC32.txt")));
+
     struct aws_s3_tester_meta_request_options put_options = {
         .allocator = allocator,
         .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
         .checksum_algorithm = AWS_SCA_CRC32,
         .put_options =
             {
-                .object_path_override = aws_byte_cursor_from_c_str("/upload/review_1MB_CRC32.txt"),
+                .object_path_override = aws_byte_cursor_from_buf(&object_path_buf),
                 .object_size_mb = 1,
                 .skip_content_length = true,
             },
@@ -8790,6 +11843,7 @@ static int s_test_s3_upload_review_no_content_length(struct aws_allocator *alloc
     ASSERT_UINT_EQUALS(MB_TO_BYTES(1), test_results.upload_review.part_sizes_array[0]);
     ASSERT_STR_EQUALS("4hP4ig==", aws_string_c_str(test_results.upload_review.part_checksums_array[0]));
 
+    aws_byte_buf_clean_up(&object_path_buf);
     aws_s3_meta_request_test_results_clean_up(&test_results);
     return 0;
 }
@@ -8809,7 +11863,10 @@ static int s_upload_review_raise_canceled_error(
 AWS_TEST_CASE(test_s3_upload_review_rejection, s_test_s3_upload_review_rejection)
 static int s_test_s3_upload_review_rejection(struct aws_allocator *allocator, void *ctx) {
     (void)ctx;
-    struct aws_byte_cursor object_path = aws_byte_cursor_from_c_str("/upload/review_rejection.txt");
+    struct aws_byte_buf object_path_buf;
+    ASSERT_SUCCESS(aws_s3_tester_upload_file_path_init(
+        allocator, &object_path_buf, aws_byte_cursor_from_c_str("/review_rejection.txt")));
+    struct aws_byte_cursor object_path = aws_byte_cursor_from_buf(&object_path_buf);
 
     struct aws_s3_tester tester;
     ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
@@ -8874,6 +11931,7 @@ static int s_test_s3_upload_review_rejection(struct aws_allocator *allocator, vo
 
     aws_s3_meta_request_test_results_clean_up(&test_results);
     aws_s3_client_release(client);
+    aws_byte_buf_clean_up(&object_path_buf);
     aws_s3_tester_clean_up(&tester);
     return 0;
 }
@@ -8884,7 +11942,10 @@ AWS_TEST_CASE(test_s3_upload_review_checksum_location_none, s_test_s3_upload_rev
 static int s_test_s3_upload_review_checksum_location_none(struct aws_allocator *allocator, void *ctx) {
     (void)ctx;
 
-    struct aws_byte_cursor object_path = aws_byte_cursor_from_c_str("/upload/review_10MB_no_CRC32.txt");
+    struct aws_byte_buf object_path_buf;
+    ASSERT_SUCCESS(aws_s3_tester_upload_file_path_init(
+        allocator, &object_path_buf, aws_byte_cursor_from_c_str("/review_10MB_no_CRC32.txt")));
+    struct aws_byte_cursor object_path = aws_byte_cursor_from_buf(&object_path_buf);
 
     struct aws_s3_tester tester;
     ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
@@ -8943,6 +12004,7 @@ static int s_test_s3_upload_review_checksum_location_none(struct aws_allocator *
 
     aws_s3_meta_request_test_results_clean_up(&test_results);
     aws_s3_client_release(client);
+    aws_byte_buf_clean_up(&object_path_buf);
     aws_s3_tester_clean_up(&tester);
     return 0;
 }
@@ -8951,7 +12013,10 @@ AWS_TEST_CASE(test_s3_upload_review_checksum_location_none_async, s_test_s3_uplo
 static int s_test_s3_upload_review_checksum_location_none_async(struct aws_allocator *allocator, void *ctx) {
     (void)ctx;
 
-    struct aws_byte_cursor object_path = aws_byte_cursor_from_c_str("/upload/review_10MB_no_CRC32.txt");
+    struct aws_byte_buf object_path_buf;
+    ASSERT_SUCCESS(aws_s3_tester_upload_file_path_init(
+        allocator, &object_path_buf, aws_byte_cursor_from_c_str("/review_10MB_no_CRC32.txt")));
+    struct aws_byte_cursor object_path = aws_byte_cursor_from_buf(&object_path_buf);
 
     struct aws_s3_tester tester;
     ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
@@ -8984,6 +12049,7 @@ static int s_test_s3_upload_review_checksum_location_none_async(struct aws_alloc
 
     aws_s3_meta_request_test_results_clean_up(&test_results);
     aws_s3_client_release(client);
+    aws_byte_buf_clean_up(&object_path_buf);
     aws_s3_tester_clean_up(&tester);
     return 0;
 }
@@ -8995,7 +12061,10 @@ AWS_TEST_CASE(
 static int s_test_s3_upload_review_checksum_location_none_async_noop_part(struct aws_allocator *allocator, void *ctx) {
     (void)ctx;
 
-    struct aws_byte_cursor object_path = aws_byte_cursor_from_c_str("/upload/review_10MB_no_CRC32.txt");
+    struct aws_byte_buf object_path_buf;
+    ASSERT_SUCCESS(aws_s3_tester_upload_file_path_init(
+        allocator, &object_path_buf, aws_byte_cursor_from_c_str("/review_10MB_no_CRC32.txt")));
+    struct aws_byte_cursor object_path = aws_byte_cursor_from_buf(&object_path_buf);
 
     struct aws_s3_tester tester;
     ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
@@ -9030,6 +12099,7 @@ static int s_test_s3_upload_review_checksum_location_none_async_noop_part(struct
 
     aws_s3_meta_request_test_results_clean_up(&test_results);
     aws_s3_client_release(client);
+    aws_byte_buf_clean_up(&object_path_buf);
     aws_s3_tester_clean_up(&tester);
     return 0;
 }
@@ -9086,6 +12156,150 @@ static int s_test_s3_default_get_without_content_length(struct aws_allocator *al
     aws_s3_meta_request_test_results_clean_up(&meta_request_test_results);
     aws_string_destroy(host_name);
     aws_http_message_release(message);
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+
+    return AWS_OP_SUCCESS;
+}
+
+AWS_TEST_CASE(
+    test_s3_get_object_size_hint_sizes_first_request_buffer,
+    s_test_s3_get_object_size_hint_sizes_first_request_buffer)
+static int s_test_s3_get_object_size_hint_sizes_first_request_buffer(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    /* Verify that when object_size_hint is provided, the first GET request's range end reflects the hint
+     * rather than the full part_size. This ensures we don't over-reserve buffer memory. */
+
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    /* Use a part_size larger than the object so the hint fits in one part */
+    size_t part_size = MB_TO_BYTES(20);
+    struct aws_s3_tester_client_options client_options = {
+        .part_size = part_size,
+    };
+
+    struct aws_s3_client *client = NULL;
+    ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
+
+    struct aws_s3_meta_request_test_results test_results;
+    aws_s3_meta_request_test_results_init(&test_results, allocator);
+
+    /* Hint exactly matches the object size. The first request buffer reservation should be sized to
+     * the hint (10MB - 1), not the full part_size (20MB - 1). */
+    uint64_t object_size_hint = MB_TO_BYTES(10);
+
+    struct aws_s3_tester_meta_request_options get_options = {
+        .allocator = allocator,
+        .meta_request_type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+        .validate_type = AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_SUCCESS,
+        .client = client,
+        .get_options =
+            {
+                .object_path = g_pre_existing_object_10MB,
+            },
+        .object_size_hint = &object_size_hint,
+    };
+
+    ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &get_options, &test_results));
+
+    /* The first (and only) request should have part_range_end == object_size_hint - 1, not part_size - 1.
+     * Without the fix, this would be part_size - 1 (20MB - 1 = 20971519). */
+    uint64_t first_range_end = 0;
+    struct aws_s3_request_metrics *first_metrics = NULL;
+    ASSERT_TRUE(aws_array_list_length(&test_results.synced_data.succeed_metrics) > 0);
+    ASSERT_SUCCESS(aws_array_list_get_at(&test_results.synced_data.succeed_metrics, (void **)&first_metrics, 0));
+    aws_s3_request_metrics_get_part_range_end(first_metrics, &first_range_end);
+    ASSERT_UINT_EQUALS(object_size_hint - 1, first_range_end);
+
+    aws_s3_meta_request_test_results_clean_up(&test_results);
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+
+    return AWS_OP_SUCCESS;
+}
+
+AWS_TEST_CASE(
+    test_s3_get_object_size_hint_too_small_falls_back_to_ranged_get,
+    s_test_s3_get_object_size_hint_too_small_falls_back_to_ranged_get)
+static int s_test_s3_get_object_size_hint_too_small_falls_back_to_ranged_get(
+    struct aws_allocator *allocator,
+    void *ctx) {
+    (void)ctx;
+
+    /* When object_size_hint is smaller than the actual first part, the hint-sized PART_NUMBER_1 request
+     * is cancelled at the header stage. We should keep the discovered object size and fetch the data as
+     * ranged gets, NOT re-issue another PART_NUMBER_1 request. This guards against the regression where
+     * the meta request re-entered discovery and sent a second partNumber=1 request. */
+
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+
+    /* part_size smaller than the object forces a multi-part ranged download once the size is known. */
+    size_t part_size = MB_TO_BYTES(12);
+    struct aws_s3_tester_client_options client_options = {
+        .part_size = part_size,
+    };
+
+    struct aws_s3_client *client = NULL;
+    ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
+
+    struct aws_s3_meta_request_test_results test_results;
+    aws_s3_meta_request_test_results_init(&test_results, allocator);
+
+    /* Hint of 1 byte smaller than the 10MB object, so the PART_NUMBER_1 buffer (sized to the hint)
+     * cannot hold the first part and the request is cancelled. */
+    uint64_t object_size_hint = 1024 * 1024 * 10 - 1;
+
+    struct aws_s3_tester_meta_request_options get_options = {
+        .allocator = allocator,
+        .meta_request_type = AWS_S3_META_REQUEST_TYPE_GET_OBJECT,
+        .validate_type = AWS_S3_TESTER_VALIDATE_TYPE_EXPECT_SUCCESS,
+        .client = client,
+        .get_options =
+            {
+                .object_path = g_pre_existing_object_10MB,
+            },
+        .object_size_hint = &object_size_hint,
+    };
+
+    ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &get_options, &test_results));
+
+    /* Exactly 1 failed request: the cancelled PART_NUMBER_1 whose buffer was too small. */
+    ASSERT_UINT_EQUALS(1, aws_array_list_length(&test_results.synced_data.fail_metrics));
+    {
+        struct aws_s3_request_metrics *metrics = NULL;
+        ASSERT_SUCCESS(aws_array_list_get_at(&test_results.synced_data.fail_metrics, (void **)&metrics, 0));
+        enum aws_s3_request_type request_type = AWS_S3_REQUEST_TYPE_UNKNOWN;
+        aws_s3_request_metrics_get_request_type(metrics, &request_type);
+        ASSERT_UINT_EQUALS(AWS_S3_REQUEST_TYPE_GET_OBJECT, request_type);
+        const struct aws_string *path_query = NULL;
+        aws_s3_request_metrics_get_request_path_query(metrics, &path_query);
+        ASSERT_NOT_NULL(path_query);
+        struct aws_byte_cursor path_cursor = aws_byte_cursor_from_string(path_query);
+        struct aws_byte_cursor part_number_query = aws_byte_cursor_from_c_str("partNumber");
+        struct aws_byte_cursor found = {0};
+        ASSERT_SUCCESS(aws_byte_cursor_find_exact(&path_cursor, &part_number_query, &found));
+    }
+
+    /* Exactly 1 succeeding ranged GET covering the whole 10MB object (part_size=12MB > object). */
+    ASSERT_UINT_EQUALS(1, aws_array_list_length(&test_results.synced_data.succeed_metrics));
+    {
+        struct aws_s3_request_metrics *metrics = NULL;
+        ASSERT_SUCCESS(aws_array_list_get_at(&test_results.synced_data.succeed_metrics, (void **)&metrics, 0));
+        enum aws_s3_request_type request_type = AWS_S3_REQUEST_TYPE_UNKNOWN;
+        aws_s3_request_metrics_get_request_type(metrics, &request_type);
+        ASSERT_UINT_EQUALS(AWS_S3_REQUEST_TYPE_GET_OBJECT, request_type);
+        uint64_t range_start = UINT64_MAX;
+        aws_s3_request_metrics_get_part_range_start(metrics, &range_start);
+        ASSERT_UINT_EQUALS(0, range_start);
+        uint64_t range_end = 0;
+        aws_s3_request_metrics_get_part_range_end(metrics, &range_end);
+        ASSERT_UINT_EQUALS((1024 * 1024 * 10) - 1, range_end);
+    }
+
+    aws_s3_meta_request_test_results_clean_up(&test_results);
     aws_s3_client_release(client);
     aws_s3_tester_clean_up(&tester);
 

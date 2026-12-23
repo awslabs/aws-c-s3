@@ -8,6 +8,8 @@
 
 #include <aws/auth/signing_config.h>
 #include <aws/common/ref_count.h>
+#include <aws/common/tribool.h>
+#include <aws/http/connection_manager.h>
 #include <aws/io/retry_strategy.h>
 #include <aws/s3/s3.h>
 #include <aws/s3/s3_buffer_pool.h>
@@ -84,6 +86,11 @@ enum aws_s3_meta_request_type {
      *   source will not work
      * 3. source bucket is assumed to be in the same region as dest
      * 4. source bucket and dest bucket must both be either directory buckets or regular buckets.
+     * 5. on the multipart copy path, metadata, tags, and annotations are not
+     *   automatically copied from the source object. The caller must set
+     *   `x-amz-metadata-directive: REPLACE` and include all desired metadata
+     *   headers and `x-amz-tagging` on the request. Single-part copies (< 1GB)
+     *   are not affected as S3 CopyObject natively handles COPY directives.
      *
      * Provide the `meta_request_options.copy_source_uri` to bypass limitation 1 & 2.
      */
@@ -252,6 +259,21 @@ typedef void(aws_s3_meta_request_shutdown_fn)(void *user_data);
 typedef void(aws_s3_client_shutdown_complete_callback_fn)(void *user_data);
 
 /**
+ * Callback for async pause completion or on-error resume token delivery.
+ * Delivers the resume token once the meta request finishes.
+ *
+ * @param meta_request The meta request that was paused or failed.
+ * @param resume_token The resume token (NULL if pause failed). Caller must acquire to keep.
+ * @param error_code AWS_ERROR_SUCCESS if paused, or the error code that caused the failure.
+ * @param user_data User data passed to pause_async or from meta request options.
+ */
+typedef void(aws_s3_meta_request_pause_complete_fn)(
+    struct aws_s3_meta_request *meta_request,
+    struct aws_s3_meta_request_resume_token *resume_token,
+    int error_code,
+    void *user_data);
+
+/**
  * Optional callback, for you to provide the full object checksum after the object was read.
  * Client will NOT check the checksum provided before sending it to the server.
  *
@@ -297,6 +319,47 @@ enum aws_s3_checksum_location {
     AWS_SCL_TRAILER,
 };
 
+/**
+ * Which checksums a download is validated against.
+ *
+ * A download is made of one or more part responses, each of which may carry a checksum of its own body, and the
+ * whole download may also be covered by a single checksum (the object's, or one the caller supplies). These modes
+ * pick which of the two the client checks.
+ *
+ * Only applies to AWS_S3_META_REQUEST_TYPE_GET_OBJECT; ignored by other meta request types.
+ */
+enum aws_s3_checksum_validation_mode {
+    /**
+     * Default behavior, currently the same as AWS_SCVM_FULL_OBJECT.
+     */
+    AWS_SCVM_DEFAULT = 0,
+
+    /**
+     * Validate each response the client receives against the checksum that same response reports, and
+     * nothing else. A download split into parts validates each part response on its own, and nothing
+     * spanning more than one of them is ever checked.
+     *
+     * The client does not do any additional setup to validate full-object checksum and hence does not attempt
+     * any type of discovery to get full-object checksum. Setting expected checksum with this mode will result in error.
+     * Note: This will reduce durabulity guarantees whenever the client splits the request into several parallel gets
+     * (as full object checksum is not longer verified). The exception to that is get meta requests that only result
+     * in one request to server, which from practical standpoint is equivalent to full-object checksum check.
+     *
+     * A response the service reports no checksum for is not validated, so did_validate may end up false.
+     */
+    AWS_SCVM_REQUEST_ONLY,
+
+    /**
+     * Validate the whole download against a single checksum covering it, on top of validating each response
+     * against the checksum that same response reports.
+     *
+     * The client uses `expected_checksum` if given, and otherwise discovers a checksum from the service
+     * (which may cost a HeadObject request). This is best effort: when the service has no checksum covering
+     * the requested bytes to report, the download still succeeds, finishing with did_validate false.
+     */
+    AWS_SCVM_FULL_OBJECT,
+};
+
 enum aws_s3_recv_file_options {
     /**
      * Create a new file if it doesn't exist, otherwise replace the existing file.
@@ -318,6 +381,25 @@ enum aws_s3_recv_file_options {
      * file (byte 0).
      */
     AWS_S3_RECV_FILE_WRITE_TO_POSITION,
+};
+
+enum aws_s3_retry_mode {
+    /**
+     * Default Mode(0). Standard Retry strategy.
+     */
+    AWS_S3_RETRY_MODE_STANDARD = 0,
+    /**
+     * Adaptive Retry Mode: Standard + client-side rate limiting.
+     */
+    AWS_S3_RETRY_MODE_ADAPTIVE,
+    /**
+     * Exponential Backoff mode: Standard retry strategy without token budget.
+     */
+    AWS_S3_RETRY_MODE_EXPONENTIAL_BACKOFF,
+    /**
+     * No Retry Mode: Each request is attempted exactly once.
+     */
+    AWS_S3_RETRY_MODE_NONE,
 };
 
 /**
@@ -348,8 +430,16 @@ struct aws_s3_file_io_options {
     /**
      * Enable direct IO to bypass the OS cache. Helpful when the disk I/O outperforms the kernel cache.
      * Notes:
-     * - Only supported on linux for now.
-     * - Only supports upload for now.
+     * - Currently only Linux supports direct I/O. On unsupported platforms, the request transparently
+     *   falls back to buffered I/O and a warning is logged.
+     * - Supported for both upload (send_filepath) and download (recv_filepath).
+     * - This is a BEST-EFFORT optimization. The request transparently falls back to
+     *   buffered I/O (logging a warning) if any of the following preconditions are not met:
+     *     - part_size is not page-aligned
+     *     - For AWS_S3_RECV_FILE_WRITE_TO_POSITION, recv_file_position is not page-aligned
+     *     - For AWS_S3_RECV_FILE_CREATE_OR_APPEND, the existing file size is not page-aligned
+     *     - The last part of the download has an unaligned length
+     *     - Buffer allocated is NOT page size aligned.
      * - Check NOTES for O_DIRECT for additional info https://man7.org/linux/man-pages/man2/openat.2.html
      * In summary, O_DIRECT is a potentially powerful tool that should be used with caution.
      */
@@ -551,6 +641,59 @@ struct aws_s3_client_config {
     struct aws_retry_strategy *retry_strategy;
 
     /**
+     * Optional.
+     * Configuration for the S3 client's built-in retry strategy.
+     * All fields default to 0 (from zero-initialization), which means "use S3 client defaults."
+     *
+     * Ignored if retry_strategy is non-NULL. The provided strategy takes full precedence.
+     * We use a separate retry_config because the retry_strategy is unchangeable once it is provided
+     * fully constructed. We do not construct it using provided settings at the binding layer because we
+     * would have to do it per binding and would then need to explicitly know aws-c-s3 defaults
+     * at each binding instead of only having it set once here.
+     *
+     * S3 client defaults (when all fields are 0):
+     *   max_retries = 5, backoff_scale_factor_ms = 500, max_backoff_secs = 20,
+     *   jitter_mode = FULL, initial_bucket_capacity = 500
+     */
+    struct {
+        /** Maximum number of retries per request. 0 is using S3 default (5).
+         * 0 does not disable retries; set `retry_mode` to `AWS_S3_RETRY_MODE_NONE` for that.
+         *  Note: the S3 client default differs from the aws-c-io exponential backoff default (10)
+         *  and the aws-c-io standard retry strategy default (3). */
+        size_t max_retries;
+
+        /** Base delay in milliseconds for exponential backoff (delay = scale_factor * 2^attempt).
+         *  0 = default (500). */
+        uint32_t backoff_scale_factor_ms;
+
+        /** Maximum backoff delay in seconds (ceiling on any single retry delay).
+         *  0 = default (20). */
+        uint32_t max_backoff_secs;
+
+        /** Jitter mode for retry backoff.
+         *  0 (AWS_EXPONENTIAL_BACKOFF_JITTER_DEFAULT) = FULL jitter.
+         *  See enum aws_exponential_backoff_jitter_mode in aws/io/retry_strategy.h. */
+        enum aws_exponential_backoff_jitter_mode jitter_mode;
+
+        /** Token bucket capacity per host partition (circuit breaker). 0 = default (500). */
+        size_t initial_bucket_capacity;
+
+        /**
+         * Retry Mode for choosing different retries strategy.
+         * 0 (AWS_S3_RETRY_MODE_STANDARD) = Standard Retry,
+         * 1 (AWS_S3_RETRY_MODE_ADAPTIVE) = Adaptive Retry,
+         * 2 (AWS_S3_RETRY_MODE_EXPONENTIAL_BACKOFF) = Exponential backoff, no token budget.
+         * 3 (AWS_S3_RETRY_MODE_NONE) = No Retry.
+         */
+        enum aws_s3_retry_mode retry_mode;
+
+        /**
+         * Adaptive retry mode only: if true, fail when no send token is available instead of waiting. Default false.
+         */
+        bool fast_fail_if_no_token;
+    } retry_config;
+
+    /**
      * TODO: move MD5 config to checksum config.
      * For multi-part upload, content-md5 will be calculated if the AWS_MR_CONTENT_MD5_ENABLED is specified
      *     or initial request has content-md5 header.
@@ -667,8 +810,62 @@ struct aws_s3_client_config {
      */
     aws_s3_buffer_pool_factory_fn *buffer_pool_factory_fn;
 
-    /* User data thats passed into pool factory. */
+    /* User data that's passed into pool factory. */
     void *buffer_pool_user_data;
+
+    /**
+     * Whether a download may deliver received parts as they arrive rather than in object order.
+     *
+     * For a download given a `recv_filepath`, writing out of order lets several parts reach the disk at
+     * once, which is what allows a download to exceed the throughput of a single writer. This is on
+     * unless you turn it off: each part is written at its own absolute file offset, so arrival order is
+     * invisible in the finished file.
+     *
+     * For a download delivered through `body_callback`, out-of-order delivery stops a part from waiting
+     * on the part ahead of it, which frees its buffer sooner and removes the latency a single slow part
+     * adds to everything behind it. It does NOT make the callback concurrent: the callback still fires
+     * from one thread, one part at a time, exactly as it does today. Only the order changes, so
+     * `range_start` no longer advances contiguously and your sink must place each range by
+     * `range_start` rather than appending. Because that is visible in your own code, it requires
+     * AWS_TRIBOOL_TRUE -- AWS_TRIBOOL_UNSET leaves callback delivery in object order.
+     *
+     * The trade for a file destination is what a partial file contains. Ordered delivery leaves a valid
+     * prefix, so an interrupted download yields a file that is short but complete as far as it goes.
+     * Out-of-order delivery can leave gaps, so a partial file is only meaningful together with the
+     * download resume token, which reports how many bytes from the start are contiguous.
+     *
+     * Ignored when a response carries a whole-object checksum that can only be verified by hashing the
+     * body in order; such a request delivers in order and logs a warning.
+     *
+     * Leave AWS_TRIBOOL_UNSET to let the client decide, which currently means out of order for a file
+     * destination and in order for a body callback. The AWS_CRT_S3_ORDERED_DELIVERY environment variable
+     * changes that decision to in order for both; it applies only when neither this field nor the request
+     * asked for something, so setting either one keeps the answer yours.
+     *
+     * A single request can override this via `aws_s3_meta_request_options.out_of_order_delivery`.
+     */
+    enum aws_tribool out_of_order_delivery;
+
+    /**
+     * Optional.
+     * Number of threads the client dedicates to file I/O.
+     *
+     * These threads do nothing but read from and write to files, which keeps a blocking disk
+     * operation from delaying the response processing and user callbacks that share the client's
+     * other threads. The count is also the number of parts a download can have in flight to the
+     * disk at once, so it bounds how much of the disk's throughput a single client can use.
+     *
+     * Raising it past the point where the disk saturates buys nothing and costs threads. Lowering
+     * it below the disk's concurrency leaves throughput on the table.
+     *
+     * Can also be set via the AWS_CRT_S3_NUM_FILE_IO_THREADS environment variable.
+     * This config field takes priority over the env var; the env var is only consulted
+     * when this field is 0 (default).
+     *
+     * Defaults to min(s_default_max_num_file_io_threads, number of event loops in the client
+     * bootstrap's event loop group).
+     */
+    uint16_t num_file_io_threads;
 };
 
 struct aws_s3_checksum_config {
@@ -717,6 +914,12 @@ struct aws_s3_checksum_config {
      * they exist. Calculate the corresponding checksum on the response bodies. The meta request will finish with a did
      * validate field and set the error code to AWS_ERROR_S3_RESPONSE_CHECKSUM_MISMATCH if the calculated
      * checksum, and checksum found in the response header do not match.
+     *
+     * A checksum is only used when it describes the bytes being downloaded. For a ranged GET the object's own
+     * checksum covers bytes the caller did not ask for, so only the checksums of individual part responses can be
+     * validated. See the did_validate field of aws_s3_meta_request_result for what ends up being reported.
+     *
+     * Which checksums are checked is controlled by `response_checksum_validation_mode`.
      */
     bool validate_response_checksum;
 
@@ -734,6 +937,53 @@ struct aws_s3_checksum_config {
      * If the response checksum was validated by client, the result will indicate which algorithm was picked.
      */
     const struct aws_array_list *validate_checksum_algorithms;
+
+    /**
+     * Optional.
+     * The checksum the caller expects of the data this request returns, base64-encoded as S3
+     * reports checksums (e.g. "NSRBwg==").
+     *
+     * It covers exactly the bytes the request asks for: the whole object for a plain GetObject,
+     * or just the requested bytes if the message carries a Range header or a partNumber. It is
+     * not the object's checksum unless the request happens to return the whole object.
+     *
+     * When set, the client validates what it downloads against this value instead of against a
+     * checksum reported by the service, so it does not need to learn one. That lets the client
+     * skip the HeadObject request `validate_response_checksum` would otherwise make, and covers
+     * the cases where the service has no checksum for the requested bytes to report: a ranged
+     * download, or an object uploaded as a multipart upload with a composite checksum.
+     *
+     * Setting this is by itself a request to validate: the data is validated against it whether
+     * or not `validate_response_checksum` is set. The meta request finishes with did_validate
+     * set, and with the error code AWS_ERROR_S3_RESPONSE_CHECKSUM_MISMATCH if the checksum
+     * computed over the response bodies does not match this value.
+     *
+     * `expected_checksum_algorithm` must be set to the algorithm of this value.
+     *
+     * NOTE: Only applies to downloads: AWS_S3_META_REQUEST_TYPE_GET_OBJECT, or
+     * AWS_S3_META_REQUEST_TYPE_DEFAULT whose `operation_name` is "GetObject". Setting it on
+     * anything else raises AWS_ERROR_INVALID_ARGUMENT, since nothing else returns object data for
+     * the value to cover, as does setting it together with `response_checksum_validation_mode`
+     * AWS_SCVM_REQUEST_ONLY, which asks for the opposite.
+     */
+    struct aws_byte_cursor expected_checksum;
+
+    /**
+     * The algorithm of `expected_checksum`.
+     * Must be set if `expected_checksum` is set, and vice versa.
+     */
+    enum aws_s3_checksum_algorithm expected_checksum_algorithm;
+
+    /**
+     * Optional.
+     * Which checksums the download is validated against. See enum aws_s3_checksum_validation_mode.
+     *
+     * This only refines validation that was already asked for, through `validate_response_checksum` or
+     * `expected_checksum`. It does not turn validation on by itself.
+     *
+     * NOTE: Only applies to AWS_S3_META_REQUEST_TYPE_GET_OBJECT. Other meta request types ignore it.
+     */
+    enum aws_s3_checksum_validation_mode response_checksum_validation_mode;
 };
 
 /**
@@ -744,6 +994,8 @@ struct aws_s3_checksum_config {
  * 2) If the data is on disk, set `send_filepath` for best performance.
  * 3) If the data is available, but copying each chunk is asynchronous, set `send_async_stream`.
  * 4) If you're not sure when each chunk of data will be available, use `send_using_async_writes`.
+ * 5) If the data is already in memory and you want the client to upload it with no extra copy or
+ *    allocation, set `request_body` (DEFAULT and PUT_OBJECT meta requests).
  */
 struct aws_s3_meta_request_options {
     /* The type of meta request we will be trying to accelerate. */
@@ -817,8 +1069,60 @@ struct aws_s3_meta_request_options {
     /**
      * Set it to be true to delete the receive file on failure, otherwise, the file will be left as-is.
      * This only works with recv_filepath set.
+     * Cannot be used when writing into an existing file: meta request creation fails with
+     * AWS_ERROR_INVALID_ARGUMENT for AWS_S3_RECV_FILE_WRITE_TO_POSITION, and for AWS_S3_RECV_FILE_CREATE_OR_APPEND
+     * when the file already exists, since deleting would destroy content this transfer did not write.
      */
     bool recv_file_delete_on_failure;
+
+    /**
+     * Optional. Download the object straight into this caller-owned buffer, without copying.
+     * buffer[0] holds the first byte of the requested range (object byte 0 for a full-object GET).
+     * On success, `len` is set to the number of bytes downloaded (the requested range, cut short at
+     * the end of the object), so the data is [buffer, buffer + len). On failure, `len` stays 0 and the
+     * buffer's contents are undefined.
+     *
+     * With other options:
+     * - With read backpressure enabled, the client opens the read window itself as each part lands in
+     *   the buffer, since there are no body callbacks to call aws_s3_meta_request_increment_read_window()
+     *   from. The caller doesn't need to.
+     * - Resume tokens can't resume this download, but a paused one can be continued manually: the
+     *   first aws_s3_meta_request_resume_token_continuous_downloaded_bytes() bytes of the buffer are
+     *   valid, so issue a ranged GET for the rest of the range into a recv_buffer that views the
+     *   rest of the same buffer.
+     *
+     * Requirements:
+     * - GET_OBJECT only, and not combined with body_callback, body_callback_ex, or recv_filepath.
+     *   Otherwise creation fails with AWS_ERROR_INVALID_ARGUMENT.
+     * - `len` must be 0 (reset it to reuse a buffer). Otherwise creation fails with
+     *   AWS_ERROR_INVALID_ARGUMENT.
+     * - Don't set object_size_hint: the client already uses the buffer's capacity as the hint when the
+     *   buffer is smaller than a part. If set, it must equal the capacity. Otherwise creation fails with
+     *   AWS_ERROR_INVALID_ARGUMENT.
+     * - The capacity must hold the whole requested range. Otherwise the meta request fails with
+     *   AWS_ERROR_SHORT_BUFFER. A larger capacity is fine: `len` is set to the bytes downloaded, and the
+     *   rest of the buffer is left untouched.
+     * - The client's buffer pool must support pre-allocated buffers. The default pool does; a custom
+     *   pool must implement add_preallocated_buffer. Otherwise creation fails with
+     *   AWS_ERROR_UNSUPPORTED_OPERATION.
+     * - Not supported for a GET with partNumber in the query. Creation fails with
+     *   AWS_ERROR_UNSUPPORTED_OPERATION.
+     * - The memory must stay valid and in place until the finish callback fires. The client never
+     *   allocates or frees it.
+     * - Don't give the same memory, or overlapping memory, to two meta requests in flight at once. The
+     *   client doesn't detect it: both downloads write into it and the data is corrupted.
+     */
+    struct aws_byte_buf *recv_buffer;
+
+    /**
+     * Optional.
+     * Per-request override of the client's `out_of_order_delivery`. See that field for what the setting
+     * means and what each sink defaults to.
+     *
+     * AWS_TRIBOOL_UNSET, the default, defers to the client. Anything else wins over the client, so a
+     * single request can opt in or out without a separate client.
+     */
+    enum aws_tribool out_of_order_delivery;
 
     /**
      * Optional.
@@ -832,12 +1136,10 @@ struct aws_s3_meta_request_options {
      * Optional.
      * Overrides the client config if set.
      * If set, this controls how the meta request interact with file I/O.
-     * Read `aws_s3_file_io_options` for details.
-     *  Notes: Only applies when `send_filepath` is set.
-     *  TODO: adapt it to `recv_filepath`.
      *
-     * Note: if both client and meta request don't set this, for objects larger than 2TiB, this will be set to a default
-     * options with `should_stream` to be True and others follow the default to avoid memory issues.
+     * Note: if both client and meta request don't set this, for objects larger than g_streaming_object_size_threshold,
+     * this will be set to a default options with `should_stream` to be True and others follow the default to avoid
+     * memory issues.
      *
      * eg:
      * - When the file is too large to fit in the buffer, set `should_stream` to avoid buffering the whole parts in
@@ -872,6 +1174,35 @@ struct aws_s3_meta_request_options {
      * Do not set if the body is being passed by other means (see note above).
      */
     bool send_using_async_writes;
+
+    /**
+     * Optional - EXPERIMENTAL/UNSTABLE
+     * If set, the request body is sent directly from this caller-owned memory, with no additional
+     * allocation or copy by the client.
+     *
+     * Use this when you already hold the entire fixed request body in memory (e.g. in a buffer from your
+     * own memory pool) and want to avoid the client allocating a new buffer and copying into it.
+     *
+     * Memory ownership / lifetime:
+     * - The client BORROWS this memory; it never copies, frees, or modifies it.
+     * - The memory MUST stay valid and unmodified until the meta request completes. The client
+     *   re-reads it on every send attempt, so it must outlive all retries. To learn when it is safe
+     *   to free or reuse the memory, use the meta request's shutdown callback (the `aws_s3_meta_request_shutdown_fn`
+     *   passed when the meta request was created); it is invoked once the meta request is fully torn
+     *   down, after the request and all its retries are done.
+     *
+     * Supported for:
+     * - AWS_S3_META_REQUEST_TYPE_DEFAULT: sent as a single request.
+     * - AWS_S3_META_REQUEST_TYPE_PUT_OBJECT: sent as a single PutObject at or below the multipart upload
+     *   threshold. Above it, sent as a multipart upload with parts sent in parallel, each straight from its slice
+     *   of this memory. That requires the client's buffer pool to support pre-allocated buffers (the default
+     *   pool does); otherwise creation fails with AWS_ERROR_UNSUPPORTED_OPERATION. A paused upload can be resumed
+     *   with its resume token and the same memory.
+     *
+     * Do not set if the body is being passed by other means (i.e. the message body-stream,
+     * send_filepath, send_async_stream, or send_using_async_writes).
+     */
+    struct aws_byte_cursor request_body;
 
     /**
      * Optional.
@@ -1005,6 +1336,8 @@ struct aws_s3_meta_request_options {
      * The optimal strategy for downloading a file depends on its size.
      * Set this hint to help the S3 client choose the best strategy for this particular file.
      * This is just used as an estimate, so it's okay to provide an approximate value if the exact size is unknown.
+     * Don't set it with recv_buffer: the client uses the buffer's capacity as the hint when needed, and a hint that
+     * doesn't equal the capacity fails creation with AWS_ERROR_INVALID_ARGUMENT.
      */
     const uint64_t *object_size_hint;
 
@@ -1018,6 +1351,20 @@ struct aws_s3_meta_request_options {
     /* When set, this will cap the number of active connections for the meta request. When 0, the client will determine
      * it based on client side settings. (Recommended) */
     uint32_t max_active_connections_override;
+
+    /**
+     * Optional.
+     * Callback invoked with a resume token when a meta request fails unexpectedly.
+     * Allows persisting state for later resume without re-transferring completed parts.
+     * Supported for both upload (PUT) and download (GET) meta requests.
+     * Uses the same user_data as other callbacks.
+     * The token is NULL when no resumable state was captured.
+     * WARNING: for a file download with recv_file_delete_on_failure, the deletion is
+     * respected — the partial file is deleted on error, leaving nothing to resume on,
+     * and this callback fires with a NULL token. Do not set recv_file_delete_on_failure
+     * if you intend to resume from this callback's token.
+     */
+    aws_s3_meta_request_pause_complete_fn *on_error_resume_token;
 };
 
 /* Result details of a meta request.
@@ -1052,15 +1399,22 @@ struct aws_s3_meta_request_result {
     /* Response status of the failed request or of the entire meta request. */
     int response_status;
 
-    /* Only set for GET request.
-     * Was the server side checksum compared against a calculated checksum of the response body. This may be false
-     * even if validate_get_response_checksum was set because the object was uploaded without a checksum, or was
-     * uploaded as a multipart object.
+    /* Only set for GET requests.
+     * True if every byte delivered was compared against a checksum the server reported. That happens two ways: the
+     * object's own checksum covered the whole download and was compared against a running sum of it, or every part
+     * response carried a checksum of its own and each was compared against that part's bytes. Either way, a
+     * mismatch fails the meta request with AWS_ERROR_S3_RESPONSE_CHECKSUM_MISMATCH.
      *
-     * If the object to get is multipart object, the part checksum MAY be validated if the part size to get matches the
-     * part size uploaded. In that case, if any part mismatch the checksum received, the meta request will fail with
-     * checksum mismatch. However, even if the parts checksum were validated, this will NOT be set to true, as the
-     * checksum for the whole meta request was NOT validated.
+     * This may be false even if validate_response_checksum was set:
+     *  - the object was uploaded without a checksum;
+     *  - the download is a ranged GET, so the object's own checksum covers bytes the caller did not ask for, and
+     *    the parts being fetched carried no checksum of their own;
+     *  - the object was uploaded as a multipart upload with a composite checksum, which describes a list of part
+     *    checksums rather than the object's bytes, and the parts being fetched do not line up with the parts
+     *    uploaded. An object uploaded with a full-object checksum is validated like any single-part object.
+     *
+     * It is also all-or-nothing: if any one part response carried no checksum, this stays false even though the
+     * other parts were checked.
      **/
     bool did_validate;
 
@@ -1071,7 +1425,46 @@ struct aws_s3_meta_request_result {
     int error_code;
 };
 
+/* Upper limit on the event loops of the default client bootstrap.
+ * Based on experiments, we never needed more than 64 event loops to reach the target throughput.
+ * The limit of 96 leaves headroom for high-performance instances. */
+#define AWS_S3_DEFAULT_MAX_EVENT_LOOPS 96
+
+/**
+ * Options for aws_s3_client_bootstrap_default(). Zero values select the defaults.
+ */
+struct aws_s3_client_bootstrap_options {
+    /**
+     * Number of event loops in the network event loop group.
+     * 0 selects one per logical CPU, up to AWS_S3_DEFAULT_MAX_EVENT_LOOPS. A larger value is used as given.
+     */
+    uint16_t event_loop_count;
+
+    /**
+     * Maximum number of entries in the host resolver cache. 0 selects 16.
+     */
+    size_t host_resolver_max_entries;
+
+    /**
+     * Target throughput in gigabits per second (Gbps). 0 selects the default.
+     * Reserved for sizing the bootstrap from the target. It is ignored for now.
+     */
+    double throughput_target_gbps;
+};
+
 AWS_EXTERN_C_BEGIN
+
+/**
+ * Creates a client bootstrap, with its own event loop group and host resolver, to pass to an S3 client.
+ * By default the event loop group has one event loop per logical CPU, up to AWS_S3_DEFAULT_MAX_EVENT_LOOPS.
+ * To use more event loops, set options->event_loop_count.
+ * options may be NULL to select all defaults.
+ * Release the result with aws_client_bootstrap_release(). Returns NULL on failure, with an error raised.
+ */
+AWS_S3_API
+struct aws_client_bootstrap *aws_s3_client_bootstrap_default(
+    struct aws_allocator *allocator,
+    const struct aws_s3_client_bootstrap_options *options);
 
 AWS_S3_API
 struct aws_s3_client *aws_s3_client_new(
@@ -1095,6 +1488,11 @@ struct aws_s3_client *aws_s3_client_acquire(struct aws_s3_client *client);
  */
 AWS_S3_API
 struct aws_s3_client *aws_s3_client_release(struct aws_s3_client *client);
+
+AWS_S3_API
+uint32_t aws_s3_client_get_max_active_connections(
+    struct aws_s3_client *client,
+    struct aws_s3_meta_request *meta_request);
 
 AWS_S3_API
 struct aws_s3_meta_request *aws_s3_client_make_meta_request(
@@ -1239,7 +1637,10 @@ AWS_S3_API
 void aws_s3_meta_request_cancel(struct aws_s3_meta_request *meta_request);
 
 /**
- * Note: pause is currently only supported on upload requests.
+ * Note: this synchronous pause only works for uploads; calling it on any other
+ * meta request type fails with AWS_ERROR_UNSUPPORTED_OPERATION. To pause a
+ * download, use aws_s3_meta_request_pause_async() instead (which supports both
+ * uploads and downloads).
  * In order to pause an ongoing upload, call aws_s3_meta_request_pause() that
  * will return resume token. Token can be used to query the state of operation
  * at the pausing time.
@@ -1268,6 +1669,25 @@ AWS_S3_API
 int aws_s3_meta_request_pause(
     struct aws_s3_meta_request *meta_request,
     struct aws_s3_meta_request_resume_token **out_resume_token);
+
+/**
+ * Asynchronously pause a meta request. The on_complete callback fires once all
+ * in-flight work has completed and the resume token is ready.
+ *
+ * For download (GET) meta requests, this waits for file writes to flush before
+ * capturing the token. For upload (PUT) meta requests, this waits for in-flight
+ * parts to complete.
+ *
+ * @param meta_request The meta request to pause.
+ * @param on_complete Callback invoked with the resume token once pause is complete.
+ * @param user_data User data for the callback.
+ * @return AWS_OP_SUCCESS if pause was initiated, or AWS_OP_ERR.
+ */
+AWS_S3_API
+int aws_s3_meta_request_pause_async(
+    struct aws_s3_meta_request *meta_request,
+    aws_s3_meta_request_pause_complete_fn *on_complete,
+    void *user_data);
 
 /*
  * Options to construct upload resume token.
@@ -1315,38 +1735,151 @@ struct aws_s3_meta_request_resume_token *aws_s3_meta_request_resume_token_releas
     struct aws_s3_meta_request_resume_token *resume_token);
 
 /*
- * Type of resume token.
+ * A resume token is produced by pausing a meta request (aws_s3_meta_request_pause_async(),
+ * or the on_error_resume_token callback) and describes how far the operation got.
+ * The same opaque type is used for both upload (PUT) and download (GET) tokens; use
+ * aws_s3_meta_request_resume_token_type() to tell them apart. The getters below note
+ * which token type populates each field. Getters read from the other token type return
+ * 0 (numeric) or an empty cursor (string).
+ */
+
+/*
+ * Type of the operation this token was created from.
+ * Valid for all tokens: AWS_S3_META_REQUEST_TYPE_PUT_OBJECT for upload tokens,
+ * AWS_S3_META_REQUEST_TYPE_GET_OBJECT for download tokens.
  */
 AWS_S3_API
 enum aws_s3_meta_request_type aws_s3_meta_request_resume_token_type(
     struct aws_s3_meta_request_resume_token *resume_token);
 
 /*
- * Part size associated with operation.
+ * Part size the operation was using. Always set for upload and download tokens.
+ * Upload: the size of each uploaded part.
+ * Download: the nominal size of each ranged GET (the first and last parts may be
+ * smaller).
  */
 AWS_S3_API
 uint64_t aws_s3_meta_request_resume_token_part_size(struct aws_s3_meta_request_resume_token *resume_token);
 
 /*
- * Total num parts associated with operation.
+ * Total number of parts the operation was split into. Always set for upload and
+ * download tokens.
  */
 AWS_S3_API
 size_t aws_s3_meta_request_resume_token_total_num_parts(struct aws_s3_meta_request_resume_token *resume_token);
 
 /*
- * Num parts completed.
+ * Number of parts that completed before the pause.
+ * Upload: number of parts uploaded. During resume it is used for sanity checking
+ * against uploads on the S3 side: if the upload id no longer exists (already resumed
+ * using this token, or pause was called after the upload completed) and this equals
+ * total_num_parts, resume becomes a noop.
+ * Download: number of parts successfully fetched at pause time.
  */
 AWS_S3_API
 size_t aws_s3_meta_request_resume_token_num_parts_completed(struct aws_s3_meta_request_resume_token *resume_token);
 
 /*
- * Upload id associated with operation.
- * Only valid for tokens returned from upload operation. For all other operations
- * this will return empty.
+ * Multipart upload id of the paused upload.
+ * Upload tokens only; empty cursor for download tokens.
  */
 AWS_S3_API
 struct aws_byte_cursor aws_s3_meta_request_resume_token_upload_id(
     struct aws_s3_meta_request_resume_token *resume_token);
+
+/* TODO: the download token is currently not supported to resume on (no public constructor exists to
+ * build a GET meta request from an externally-provided download resume token). Until that lands, the
+ * alternative is for the caller to issue a new ranged GET manually, using
+ * aws_s3_meta_request_resume_token_continuous_downloaded_bytes() (offset from object_range_start) to the
+ * end of the original download (object_range_end, or object_size - 1 for an unranged download) as the
+ * new Range, so only the undelivered bytes are re-fetched. */
+
+/*
+ * ETag of the S3 object being downloaded, captured from the first response.
+ * Download tokens only; empty cursor for upload tokens.
+ * Also empty if the download was paused before the first response arrived.
+ */
+AWS_S3_API
+struct aws_byte_cursor aws_s3_meta_request_resume_token_etag(
+    const struct aws_s3_meta_request_resume_token *resume_token);
+
+/*
+ * Version ID of the S3 object being downloaded.
+ * Download tokens only; empty cursor for upload tokens.
+ * Optional: empty when the bucket is unversioned or the version id was not captured.
+ */
+AWS_S3_API
+struct aws_byte_cursor aws_s3_meta_request_resume_token_version_id(
+    const struct aws_s3_meta_request_resume_token *resume_token);
+
+/*
+ * Last-Modified of the S3 object being downloaded, in HTTP-date format
+ * (RFC 9110 §5.6.7, e.g. "Wed, 09 Oct 2024 22:28:00 GMT"),
+ * captured from the first response. The exact string in the response header.
+ * Download tokens only; empty cursor for upload tokens.
+ * Optional: empty if the value was not captured before the pause.
+ */
+AWS_S3_API
+struct aws_byte_cursor aws_s3_meta_request_resume_token_s3_object_last_modified(
+    const struct aws_s3_meta_request_resume_token *resume_token);
+
+/*
+ * Total size of the S3 object being downloaded, regardless of any Range header on
+ * the request (for a ranged download this is larger than the range being fetched).
+ * Download tokens only; 0 for upload tokens.
+ * 0 if the download was paused before the object size was discovered.
+ */
+AWS_S3_API
+uint64_t aws_s3_meta_request_resume_token_object_size(const struct aws_s3_meta_request_resume_token *resume_token);
+
+/*
+ * Absolute byte offset in the object where the download's range starts.
+ * 0 for a download without a Range header.
+ * Download tokens only; 0 for upload tokens.
+ */
+AWS_S3_API
+uint64_t aws_s3_meta_request_resume_token_object_range_start(
+    const struct aws_s3_meta_request_resume_token *resume_token);
+
+/*
+ * Absolute byte offset in the object where the download's range ends (inclusive).
+ * For a download without a Range header this is object size - 1.
+ * Download tokens only; 0 for upload tokens.
+ * 0 if the download was paused before the object size was discovered.
+ */
+AWS_S3_API
+uint64_t aws_s3_meta_request_resume_token_object_range_end(const struct aws_s3_meta_request_resume_token *resume_token);
+
+/*
+ * Number of bytes downloaded continuously from the start of the range, with no
+ * gaps. Everything before this offset (relative to object_range_start) has been
+ * downloaded.
+ * Download tokens only; 0 for upload tokens.
+ */
+AWS_S3_API
+uint64_t aws_s3_meta_request_resume_token_continuous_downloaded_bytes(
+    const struct aws_s3_meta_request_resume_token *resume_token);
+
+/*
+ * Total number of bytes downloaded before the pause. May be greater than
+ * continuous_downloaded_bytes when parts completed out of order, leaving gaps.
+ * Equals continuous_downloaded_bytes when delivery was strictly in order.
+ * Download tokens only; 0 for upload tokens.
+ */
+AWS_S3_API
+uint64_t aws_s3_meta_request_resume_token_total_downloaded_bytes(
+    const struct aws_s3_meta_request_resume_token *resume_token);
+
+/*
+ * Last-modified time of the local receive file (nanoseconds since the Unix epoch),
+ * captured after the file handle was closed during the pause.
+ * Download tokens only, and only when the download was writing to a file
+ * (recv_filepath); 0 for upload tokens, downloads that deliver via body callback,
+ * or when the timestamp could not be queried.
+ */
+AWS_S3_API
+uint64_t aws_s3_meta_request_resume_token_file_last_modified_epoch_ns(
+    const struct aws_s3_meta_request_resume_token *resume_token);
 
 /**
  * Add a reference, keeping this object alive.
@@ -1588,6 +2121,22 @@ AWS_S3_API
 void aws_s3_request_metrics_get_host_address(
     const struct aws_s3_request_metrics *metrics,
     const struct aws_string **out_host_address);
+
+/**
+ * Get whether the request was made over TLS (https) or plaintext (http). This will always be available.
+ */
+AWS_S3_API
+bool aws_s3_request_metrics_get_is_https(const struct aws_s3_request_metrics *metrics);
+
+/**
+ * Get a snapshot of the endpoint's HTTP connection manager metrics, taken right before this request
+ * asks for a connection. This reflects the manager's overall state at that instant, not just this
+ * request. This will always be available.
+ */
+AWS_S3_API
+void aws_s3_request_metrics_get_http_manager_metrics(
+    const struct aws_s3_request_metrics *metrics,
+    struct aws_http_manager_metrics *out_metrics);
 
 /**
  * Get the IP address of the request connected to.

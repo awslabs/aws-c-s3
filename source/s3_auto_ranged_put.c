@@ -12,7 +12,10 @@
 #include "aws/s3/private/s3_util.h"
 #include <aws/common/clock.h>
 #include <aws/common/encoding.h>
+#include <aws/common/environment.h>
 #include <aws/common/string.h>
+#include <aws/common/thread.h>
+#include <aws/common/xml_parser.h>
 #include <aws/io/stream.h>
 
 /* TODO: better logging of steps */
@@ -37,14 +40,72 @@ static const uint32_t s_unknown_length_default_num_parts = 32;
  * (1st meta-request as queue of 100 "work tokens" that it needs to read
  * the stream for, while later meta-requests are doing nothing waiting for work tokens)
  *
+ * Can be overridden via env var AWS_CRT_S3_MAX_PARTS_PENDING_READ.
+ *
  * TODO: this value needs further benchmarking. */
-static const uint32_t s_max_parts_pending_read = 5;
+static const uint32_t s_max_parts_pending_read_default = 5;
+static const char *s_max_parts_pending_read_env_var = "AWS_CRT_S3_MAX_PARTS_PENDING_READ";
+static uint32_t s_max_parts_pending_read = 0;
+static aws_thread_once s_max_parts_pending_read_once = AWS_THREAD_ONCE_STATIC_INIT;
+
+static void s_max_parts_pending_read_init(void *user_data) {
+    struct aws_allocator *allocator = user_data;
+    s_max_parts_pending_read = s_max_parts_pending_read_default;
+    struct aws_string *from_env = aws_get_env_nonempty(allocator, s_max_parts_pending_read_env_var);
+    if (from_env) {
+        uint64_t parsed = 0;
+        if (!aws_byte_cursor_utf8_parse_u64(aws_byte_cursor_from_string(from_env), &parsed) && parsed > 0 &&
+            parsed <= UINT32_MAX) {
+            s_max_parts_pending_read = (uint32_t)parsed;
+            AWS_LOGF_INFO(
+                AWS_LS_S3_META_REQUEST,
+                "Using %s=%" PRIu32 " from environment.",
+                s_max_parts_pending_read_env_var,
+                s_max_parts_pending_read);
+        } else {
+            AWS_LOGF_WARN(
+                AWS_LS_S3_META_REQUEST,
+                "Ignoring invalid value for env var %s; using default %" PRIu32 ".",
+                s_max_parts_pending_read_env_var,
+                s_max_parts_pending_read_default);
+        }
+        aws_string_destroy(from_env);
+    } else {
+        AWS_LOGF_INFO(
+            AWS_LS_S3_META_REQUEST,
+            "Using %" PRIu32 " because no value was set from environment.",
+            s_max_parts_pending_read);
+    }
+}
+
+static uint32_t s_get_max_parts_pending_read(struct aws_allocator *allocator) {
+    aws_thread_call_once(&s_max_parts_pending_read_once, s_max_parts_pending_read_init, allocator);
+    return s_max_parts_pending_read;
+}
 
 static const struct aws_byte_cursor s_create_multipart_upload_copy_headers[] = {
     AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("x-amz-server-side-encryption-customer-algorithm"),
     AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("x-amz-server-side-encryption-customer-key-MD5"),
     AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("x-amz-server-side-encryption-context"),
 };
+
+static const struct aws_byte_cursor s_sse_header_name =
+    AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("x-amz-server-side-encryption");
+static const struct aws_byte_cursor s_sse_customer_algorithm_header_name =
+    AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("x-amz-server-side-encryption-customer-algorithm");
+/* Prefix of both "aws:kms" (SSE-KMS) and "aws:kms:dsse" (DSSE-KMS) */
+static const struct aws_byte_cursor s_sse_kms_value_prefix = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("aws:kms");
+
+/* S3 only returns an MD5 of the part data as ETag for unencrypted and SSE-S3 uploads.
+ * For SSE-KMS, DSSE-KMS and SSE-C, each upload of the same part gets a different ETag. */
+static bool s_headers_imply_nondeterministic_part_etags(const struct aws_http_headers *headers) {
+    struct aws_byte_cursor sse_value;
+    if (aws_http_headers_get(headers, s_sse_header_name, &sse_value) == AWS_OP_SUCCESS &&
+        aws_byte_cursor_starts_with_ignore_case(&sse_value, &s_sse_kms_value_prefix)) {
+        return true;
+    }
+    return aws_http_headers_has(headers, s_sse_customer_algorithm_header_name);
+}
 
 /* Data for aws_s3_auto_ranged_put's async vtable->prepare_request() job */
 struct aws_s3_auto_ranged_put_prepare_request_job {
@@ -116,6 +177,9 @@ static int s_s3_auto_ranged_put_pause(
     struct aws_s3_meta_request *meta_request,
     struct aws_s3_meta_request_resume_token **resume_token);
 
+static struct aws_s3_meta_request_resume_token *s_s3_auto_ranged_put_build_resume_token_synced(
+    struct aws_s3_meta_request *meta_request);
+
 static int s_process_part_info_synced(const struct aws_s3_part_info *info, void *user_data) {
     struct aws_s3_auto_ranged_put *auto_ranged_put = user_data;
     struct aws_s3_meta_request *meta_request = &auto_ranged_put->base;
@@ -157,10 +221,15 @@ static int s_process_part_info_synced(const struct aws_s3_part_info *info, void 
     if ((checksum_cur != NULL) && (checksum_cur->len > 0)) {
         /* Create checksum context with pre-calculated checksum */
         part->checksum_context = aws_s3_upload_request_checksum_context_new_with_existing_base64_checksum(
-            auto_ranged_put->base.allocator, &auto_ranged_put->base.checksum_config, *checksum_cur);
+            auto_ranged_put->base.allocator,
+            &auto_ranged_put->base.checksum_config,
+            *checksum_cur,
+            meta_request->upload_review_callback != NULL);
     } else {
         part->checksum_context = aws_s3_upload_request_checksum_context_new(
-            auto_ranged_put->base.allocator, &auto_ranged_put->base.checksum_config);
+            auto_ranged_put->base.allocator,
+            &auto_ranged_put->base.checksum_config,
+            meta_request->upload_review_callback != NULL);
     }
     if (part->checksum_context == NULL) {
         aws_mem_release(meta_request->allocator, part);
@@ -277,7 +346,9 @@ static int s_try_init_resume_state_from_persisted_data(
     auto_ranged_put->synced_data.num_parts_noop = 0;
     auto_ranged_put->synced_data.create_multipart_upload_sent = true;
     auto_ranged_put->synced_data.create_multipart_upload_completed = true;
-    auto_ranged_put->upload_id = aws_string_clone_or_reuse(allocator, resume_token->multipart_upload_id);
+    if (resume_token->multipart_upload_id) {
+        auto_ranged_put->upload_id = aws_string_new_from_string(allocator, resume_token->multipart_upload_id);
+    }
 
     struct aws_s3_list_parts_params list_parts_params = {
         .key = request_path,
@@ -321,6 +392,7 @@ static struct aws_s3_meta_request_vtable s_s3_auto_ranged_put_vtable = {
     .destroy = s_s3_meta_request_auto_ranged_put_destroy,
     .finish = aws_s3_meta_request_finish_default,
     .pause = s_s3_auto_ranged_put_pause,
+    .build_resume_token_synced = s_s3_auto_ranged_put_build_resume_token_synced,
 };
 
 /**
@@ -390,6 +462,58 @@ struct aws_s3_meta_request *aws_s3_meta_request_auto_ranged_put_new(
         aws_mem_release(allocator, auto_ranged_put);
         return NULL;
     }
+    /* An upload's parts are positioned from the start of its body, so that start is known now. Parts reserve
+     * pool buffers, and a reservation needs it resolved. */
+    auto_ranged_put->base.requested_range_start = 0;
+    auto_ranged_put->base.requested_range_start_resolved = true;
+
+    /* request_body: each part is sent straight from the caller's memory, so the client's buffer pool must
+     * serve it as a pre-allocated buffer. A pool that can't is rejected (AWS_ERROR_UNSUPPORTED_OPERATION), as
+     * for recv_buffer. The pool keeps its own copy of the view, which is only ever read, never written. */
+    if (options->request_body.ptr != NULL) {
+        struct aws_byte_buf view = aws_byte_buf_from_array(options->request_body.ptr, options->request_body.len);
+        if (aws_s3_buffer_pool_add_preallocated_buffer(client->buffer_pool, &auto_ranged_put->base, &view)) {
+            int error_code = aws_last_error_or_unknown();
+            AWS_LOGF_ERROR(
+                AWS_LS_S3_META_REQUEST,
+                "id=%p Could not create auto-ranged-put meta request; the client's buffer pool doesn't support "
+                "request_body (error %d: %s).",
+                (void *)&auto_ranged_put->base,
+                error_code,
+                aws_error_str(error_code));
+            /* Release before raising: aws_s3_meta_request_release runs destructors that can
+             * overwrite the thread-local error, and the caller reads aws_last_error(). */
+            aws_s3_meta_request_release(&auto_ranged_put->base);
+            aws_raise_error(error_code);
+            return NULL;
+        }
+        /* Set only once the pool has it, so destroy removes it exactly when it was added. */
+        auto_ranged_put->base.request_body = options->request_body;
+    }
+
+    /* The buffer reserved for each request is meta_request->part_size, EXCEPT when the body
+     * streams from a file: aws_s3_request_new then sizes it at 2 * g_streaming_buffer_size
+     * regardless of part size, so a part larger than max_part_size costs nothing extra. Parts sent
+     * straight from request_body don't use pool memory at all. */
+    bool file_streaming =
+        auto_ranged_put->base.fio_opts.should_stream && auto_ranged_put->base.request_body_parallel_stream != NULL;
+
+    if (!file_streaming && auto_ranged_put->base.request_body.ptr == NULL && part_size > client->max_part_size) {
+        AWS_LOGF_ERROR(
+            AWS_LS_S3_META_REQUEST,
+            "id=%p Could not create auto-ranged-put meta request; part size of %" PRIu64
+            " exceeds the maximum part size of %" PRIu64 ". Increase the client memory limit, raise max_part_size, "
+            "or reduce the part size.",
+            (void *)&auto_ranged_put->base,
+            (uint64_t)part_size,
+            client->max_part_size);
+
+        /* Release before raising: aws_s3_meta_request_release runs destructors that can
+         * overwrite the thread-local error, and the caller reads aws_last_error(). */
+        aws_s3_meta_request_release(&auto_ranged_put->base);
+        aws_raise_error(AWS_ERROR_S3_PART_SIZE_EXCEEDS_MEMORY_LIMIT);
+        return NULL;
+    }
 
     auto_ranged_put->has_content_length = has_content_length;
     auto_ranged_put->content_length = has_content_length ? content_length : 0;
@@ -401,6 +525,13 @@ struct aws_s3_meta_request *aws_s3_meta_request_auto_ranged_put_new(
 
     auto_ranged_put->threaded_update_data.next_part_number = 1;
     auto_ranged_put->synced_data.is_body_stream_at_end = false;
+
+    /* A resumed upload skips CreateMultipartUpload, whose response shows the encryption S3 applied. Its request headers
+     * can't stand in for it: a bucket's default encryption never appears there, and a resume may leave out SSE-KMS
+     * headers, which UploadPart doesn't send. So assume any resumed upload's part ETags differ. */
+    auto_ranged_put->base.has_nondeterministic_part_etags =
+        options->resume_token != NULL ||
+        s_headers_imply_nondeterministic_part_etags(aws_http_message_get_const_headers(options->message));
 
     uint32_t initial_num_parts = auto_ranged_put->has_content_length ? num_parts : s_unknown_length_default_num_parts;
 
@@ -486,7 +617,8 @@ static bool s_should_skip_scheduling_more_parts_based_on_flags(
     }
 
     /* In all other cases, cap the number of pending-reads to something reasonable */
-    return auto_ranged_put->synced_data.num_parts_pending_read >= s_max_parts_pending_read;
+    return auto_ranged_put->synced_data.num_parts_pending_read >=
+           s_get_max_parts_pending_read(auto_ranged_put->base.allocator);
 }
 
 static void s_s3_auto_ranged_put_send_request_finish(
@@ -494,11 +626,9 @@ static void s_s3_auto_ranged_put_send_request_finish(
     struct aws_http_stream *stream,
     int error_code) {
     struct aws_s3_request *request = connection->request;
-    if (request->request_tag == AWS_S3_AUTO_RANGED_PUT_REQUEST_TAG_PART && !request->meta_request->is_express) {
+    if (request->request_tag == AWS_S3_AUTO_RANGED_PUT_REQUEST_TAG_PART &&
+        aws_s3_meta_request_should_use_upload_part_timeout(request->meta_request)) {
         /* TODO: the single part upload may also be improved from a timeout as multipart. */
-        /* Note: For S3express, server responses random ETag. Killing the connection in the middle may cause server
-         * receive two same part and result in confusing during complete MPU with etag doesn't match.
-         * Disable the first byte timeout for s3 express.  */
         aws_s3_client_update_upload_part_timeout(request->meta_request->client, request, error_code);
     }
     aws_s3_meta_request_send_request_finish_default(connection, stream, error_code);
@@ -863,11 +993,17 @@ void s_s3_auto_ranged_put_schedule_prepare_request(
     AWS_PRECONDITION(meta_request);
     AWS_PRECONDITION(request);
 
-    /* When the body stream supports reading in parallel, and it's upload parts, do parallel preparation to speed up
-     * reading. */
-    bool parallel_prepare =
-        (meta_request->request_body_parallel_stream && request->request_tag == AWS_S3_AUTO_RANGED_PUT_REQUEST_TAG_PART);
-    if (parallel_prepare && meta_request->fio_opts.should_stream) {
+    /* A meta request has exactly one body source (creation rejects more than one). */
+    bool from_file = meta_request->request_body_parallel_stream != NULL; /* send_filepath */
+    bool from_memory = meta_request->request_body.ptr != NULL;           /* request_body */
+    bool is_part = request->request_tag == AWS_S3_AUTO_RANGED_PUT_REQUEST_TAG_PART;
+
+    /* Both a file and request_body can be read at any offset, so their upload parts are prepared in parallel. */
+    bool parallel_prepare = (from_file || from_memory) && is_part;
+    /* Streaming straight from disk while sending applies to files only. A part that fits in its buffer is read in
+     * full instead of streamed through it. */
+    if (from_file && is_part && meta_request->fio_opts.should_stream &&
+        request->content_length > request->buffer_size) {
         request->fio_streaming = true;
     }
 
@@ -1028,8 +1164,8 @@ static int s_s3_new_upload_part_info_after_body(
         /* Add part to array-list */
         struct aws_s3_mpu_part_info *part =
             aws_mem_calloc(meta_request->allocator, 1, sizeof(struct aws_s3_mpu_part_info));
-        part->checksum_context =
-            aws_s3_upload_request_checksum_context_new(meta_request->allocator, &meta_request->checksum_config);
+        part->checksum_context = aws_s3_upload_request_checksum_context_new(
+            meta_request->allocator, &meta_request->checksum_config, meta_request->upload_review_callback != NULL);
         part->size = request->request_body.len;
         aws_array_list_set_at(&auto_ranged_put->synced_data.part_list, &part, request->part_number - 1);
     }
@@ -1094,7 +1230,11 @@ struct aws_future_http_message *s_s3_prepare_upload_part(struct aws_s3_request *
     part_prep->allocator = allocator;
     part_prep->request = request;
     part_prep->on_complete = aws_future_http_message_acquire(message_future);
-    if (s_compute_request_body_size(meta_request, request)) {
+    /* Only on the first prepare. With no Content-Length, reading the body can shrink content_length and
+     * part_range_end to what was actually read, and a retry skips that read and reuses the same body buffer.
+     * Recomputing here would reset them to the full part size, so progress and metrics would report bytes
+     * that were never sent. */
+    if (request->num_times_prepared == 0 && s_compute_request_body_size(meta_request, request)) {
         s_s3_prepare_upload_part_finish(part_prep, aws_last_error_or_unknown());
         return message_future;
     }
@@ -1113,7 +1253,10 @@ struct aws_future_http_message *s_s3_prepare_upload_part(struct aws_s3_request *
             (size_t)request->content_length,
             meta_request->fio_opts.direct_io);
 
-        if (request->num_times_prepared == 0) {
+        /* if request body stream creation errored, we should catch it  */
+        if (request->request_body_stream == NULL) {
+            error_code = aws_last_error_or_unknown();
+        } else if (request->num_times_prepared == 0) {
             if (s_s3_new_upload_part_info_after_body(request, meta_request, false)) {
                 error_code = aws_last_error_or_unknown();
             }
@@ -1621,6 +1764,12 @@ static void s_s3_auto_ranged_put_request_finished(
                     }
                 }
 
+                /* The response reflects the bucket's default encryption too, not just the request headers.
+                 * Set before any UploadPart request is created, as those wait for this request to complete. */
+                if (s_headers_imply_nondeterministic_part_etags(request->send_data.response_headers)) {
+                    meta_request->has_nondeterministic_part_etags = true;
+                }
+
                 struct aws_byte_cursor xml_doc = aws_byte_cursor_from_buf(&request->send_data.response_body);
 
                 /* Find the upload id for this multipart upload. */
@@ -1756,13 +1905,20 @@ static void s_s3_auto_ranged_put_request_finished(
                 aws_xml_get_body_at_path(meta_request->allocator, xml_doc, xml_path, &etag_header_value);
 
                 if (etag_header_value.len > 0) {
-                    struct aws_byte_buf etag_header_value_byte_buf =
-                        aws_replace_quote_entities(meta_request->allocator, etag_header_value);
-
-                    aws_http_headers_set(
-                        request->send_data.response_headers,
-                        g_etag_header_name,
-                        aws_byte_cursor_from_buf(&etag_header_value_byte_buf));
+                    struct aws_byte_buf etag_header_value_byte_buf;
+                    aws_byte_buf_init(&etag_header_value_byte_buf, meta_request->allocator, 20);
+                    if (aws_byte_buf_append_unescaped_xml(
+                            meta_request->allocator, etag_header_value, &etag_header_value_byte_buf)) {
+                        AWS_LOGF_ERROR(
+                            AWS_LS_S3_META_REQUEST, "Server returned unexpected etag format. skipping etag unescaping");
+                        aws_http_headers_set(
+                            request->send_data.response_headers, g_etag_header_name, etag_header_value);
+                    } else {
+                        aws_http_headers_set(
+                            request->send_data.response_headers,
+                            g_etag_header_name,
+                            aws_byte_cursor_from_buf(&etag_header_value_byte_buf));
+                    }
 
                     aws_byte_buf_clean_up(&etag_header_value_byte_buf);
                 }
@@ -1803,6 +1959,30 @@ static void s_s3_auto_ranged_put_request_finished(
 
 /* NOTES: the implementation has been copy/pasted to `s_pause_meta_request_synced` for testing purpose, if changed made
  * here, please update the other function correspondingly. */
+
+/* Build an upload resume token from current synced state (called with the synced-data lock held).
+ * Returns NULL if there is no resumable state (unknown content length, or multipart upload not yet
+ * created) — resume must restart from the beginning. */
+static struct aws_s3_meta_request_resume_token *s_s3_auto_ranged_put_build_resume_token_synced(
+    struct aws_s3_meta_request *meta_request) {
+
+    struct aws_s3_auto_ranged_put *auto_ranged_put = meta_request->impl;
+
+    if (!auto_ranged_put->has_content_length || !auto_ranged_put->synced_data.create_multipart_upload_completed) {
+        return NULL;
+    }
+
+    struct aws_s3_meta_request_resume_token *token = aws_s3_meta_request_resume_token_new(meta_request->allocator);
+    token->type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT;
+    if (auto_ranged_put->upload_id) {
+        token->multipart_upload_id = aws_string_clone_or_reuse(meta_request->allocator, auto_ranged_put->upload_id);
+    }
+    token->part_size = meta_request->part_size;
+    token->total_num_parts = auto_ranged_put->total_num_parts_from_content_length;
+    token->num_parts_completed = auto_ranged_put->synced_data.num_parts_completed;
+    return token;
+}
+
 static int s_s3_auto_ranged_put_pause(
     struct aws_s3_meta_request *meta_request,
     struct aws_s3_meta_request_resume_token **out_resume_token) {
@@ -1834,17 +2014,7 @@ static int s_s3_auto_ranged_put_pause(
      * - complete MPU started - return success, generate token and try to cancel
      *   complete MPU
      */
-    if (auto_ranged_put->synced_data.create_multipart_upload_completed) {
-
-        *out_resume_token = aws_s3_meta_request_resume_token_new(meta_request->allocator);
-
-        (*out_resume_token)->type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT;
-        (*out_resume_token)->multipart_upload_id =
-            aws_string_clone_or_reuse(meta_request->allocator, auto_ranged_put->upload_id);
-        (*out_resume_token)->part_size = meta_request->part_size;
-        (*out_resume_token)->total_num_parts = auto_ranged_put->total_num_parts_from_content_length;
-        (*out_resume_token)->num_parts_completed = auto_ranged_put->synced_data.num_parts_completed;
-    }
+    *out_resume_token = s_s3_auto_ranged_put_build_resume_token_synced(meta_request);
 
     /**
      * Cancels the meta request using the PAUSED flag to avoid deletion of uploaded parts.

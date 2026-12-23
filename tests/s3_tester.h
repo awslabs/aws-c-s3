@@ -44,6 +44,8 @@ enum AWS_S3_TESTER_SEND_META_REQUEST_FLAGS {
     AWS_S3_TESTER_SEND_META_REQUEST_WITH_CORRECT_CONTENT_MD5 = 0x00000040,
     AWS_S3_TESTER_SEND_META_REQUEST_WITH_INCORRECT_CONTENT_MD5 = 0x00000080,
     AWS_S3_TESTER_SEND_META_REQUEST_SSE_C_AES256 = 0x00000100,
+    /* aws_s3_tester_send_get_object_meta_request checks the body against the tester pattern unless this is set. */
+    AWS_S3_TESTER_SEND_META_REQUEST_SKIP_PATTERN_VERIFY = 0x00000200,
 };
 
 enum aws_s3_tester_sse_type {
@@ -144,6 +146,11 @@ struct aws_s3_tester_client_options {
     uint32_t max_active_connections_override;
     void *factory_user_data;
     uint64_t memory_limit_in_bytes;
+    aws_s3_buffer_pool_factory_fn *buffer_pool_factory_fn;
+    /* Passed straight through to aws_s3_client_config. AWS_TRIBOOL_UNSET (0) is the default, so a test
+     * that does not set this gets whatever the client decides. */
+    enum aws_tribool out_of_order_delivery;
+    enum aws_s3_retry_mode retry_mode;
 };
 
 /* should really break this up to a client setup, and a meta_request sending */
@@ -153,6 +160,14 @@ struct aws_s3_tester_meta_request_options {
     struct aws_allocator *allocator;
 
     enum aws_s3_meta_request_type meta_request_type;
+
+    /* Optional. Passed through to aws_s3_meta_request_options.on_error_resume_token.
+     * Note: the callback receives the tester's user_data; tests should use their own statics. */
+    aws_s3_meta_request_pause_complete_fn *on_error_resume_token;
+
+    /* Passed straight through to aws_s3_meta_request_options. Overrides whatever the client is set to,
+     * so a test can exercise the per-request override without a second client. */
+    enum aws_tribool out_of_order_delivery;
 
     /* Optional. When NULL, a message will attempted to be created by the meta request type specific options. */
     struct aws_http_message *message;
@@ -177,6 +192,13 @@ struct aws_s3_tester_meta_request_options {
     enum aws_s3_checksum_algorithm expected_validate_checksum_alg;
     bool disable_put_trailing_checksum;
     bool checksum_via_header;
+    /* Optional. The checksum of the data the GET is expected to return, base64-encoded, and its algorithm.
+     * Passed through to the meta request's checksum_config. */
+    struct aws_byte_cursor expected_checksum;
+    enum aws_s3_checksum_algorithm expected_checksum_algorithm;
+    /* Optional. Which checksums the download is validated against. Passed through to the meta request's
+     * checksum_config. */
+    enum aws_s3_checksum_validation_mode response_checksum_validation_mode;
 
     /* override client signing config */
     struct aws_signing_config_aws *signing_config;
@@ -208,6 +230,17 @@ struct aws_s3_tester_meta_request_options {
         /* If larger than 0, create a pre-exist file with the length */
         uint64_t pre_exist_file_length;
         bool force_dynamic_part_size;
+        /* Read the downloaded file back into out_results->received_file_content. Opt-in, so tests
+         * that only care about size do not slurp the whole object into memory. */
+        bool capture_file_content;
+        /* Set when the test expects the body callback to be invoked out of object order. The default
+         * body callback stops asserting each range continues the last one, and instead assembles the
+         * object into out_results->received_body_content by range_start. */
+        bool allow_out_of_order_body;
+        /* A successful GET is checked against the tester pattern (see aws_s3_tester_pattern_crc64nvme) over the
+         * range S3 reports, independent of the client's checksum path. Set this when the object is not pattern
+         * content. Always skipped for the mock server. */
+        bool skip_pattern_verify;
     } get_options;
 
     /* Put Object Meta request specific options. */
@@ -225,8 +258,11 @@ struct aws_s3_tester_meta_request_options {
         bool eof_requires_extra_read;
         bool invalid_request;
         bool invalid_input_stream;
+        /* Add a Content-MD5 header: valid_md5 computes it over the body, invalid_md5 sends garbage. */
         bool valid_md5;
         bool invalid_md5;
+        /* Add the tester's canned x-amz-acl header. */
+        bool acl_public_read;
         struct aws_s3_meta_request_resume_token *resume_token;
         /* manually overwrite the content length for some invalid input stream */
         size_t content_length;
@@ -277,6 +313,75 @@ struct aws_s3_meta_request_test_results {
     bool did_validate;
     enum aws_s3_checksum_algorithm validation_algorithm;
 
+    /* Captured from meta_request->recv_file_direct_io_fallback_count via a finish callback.
+     * Tests can check this to verify the expected number of O_DIRECT fallbacks occurred. */
+    size_t recv_file_direct_io_fallback_count;
+
+    /* Captured from meta_request->recv_file_direct_io via a finish callback: whether the writers
+     * actually held O_DIRECT descriptors. A zero fallback count does NOT imply this -- a path that
+     * gives up on direct I/O without recording a fallback leaves the count at 0 as well -- so a test
+     * that means to cover the direct-I/O path has to check this flag too. */
+    bool recv_file_direct_io;
+
+    /* Captured from meta_request->out_of_order_delivery via a finish callback. Lets a
+     * test confirm parts really were written out of order, rather than the run having quietly taken
+     * the ordered path and passed for the wrong reason. */
+    bool out_of_order_delivery;
+
+    /* How many regions a download spread its range requests across. 0 = object order. */
+    uint32_t spread_num_regions;
+
+    /* The downloaded file's bytes, when get_options.capture_file_content was set. Read after the
+     * meta request finished and before the tester deletes the file. */
+    struct aws_byte_buf received_file_content;
+
+    /* Set from get_options.allow_out_of_order_body. Turns off the default body callback's
+     * "each range continues the last one" assertion, which out-of-order delivery breaks by design. */
+    bool allow_out_of_order_body;
+
+    /* The object assembled from the body callback, each range placed at its own offset. Only filled
+     * when allow_out_of_order_body is set, which is what makes it meaningful: it proves the callback
+     * handed over the right bytes AND the right range_start for each one. */
+    struct aws_byte_buf received_body_content;
+
+    /* True once a body arrived at an offset behind one already delivered. Without this a passing
+     * out-of-order test could just as well have delivered everything in order. */
+    bool body_arrived_out_of_order;
+
+    /* Whether the pattern check runs for this request; body_crc64nvme is the running CRC of in-order body
+     * callbacks (out-of-order delivery is checked from received_body_content instead). */
+    bool verify_body_against_pattern;
+    uint64_t body_crc64nvme;
+
+    /* The range_start reported for the very first body chunk that arrived, and whether one arrived at
+     * all. The documented contract on aws_s3_meta_request_receive_body_callback_fn is that this equals
+     * the request's Range header start. Only meaningful under ordered delivery, where the first chunk
+     * is also the lowest-offset one. */
+    uint64_t first_body_range_start;
+    bool first_body_range_start_captured;
+
+    /* Number of body chunks the callback received. A test that means to cover multi-chunk delivery has
+     * to check this: a range that happens to fit inside one part would validate only the first chunk
+     * and still pass. */
+    size_t body_chunk_count;
+
+    /* When set, the body callback validates every chunk's range_start against `body_range_start_base`
+     * plus the bytes delivered so far, rather than against the range start the implementation computed
+     * for itself. The default comparison is circular -- it checks the reported offset against the same
+     * internal number that produced it, so a wrong computation agrees with itself -- and a base the
+     * test supplies is what makes the assertion independent of the code under test. */
+    bool validate_body_range_start_base;
+    uint64_t body_range_start_base;
+
+    /* Highest object offset reached by any delivered body, used to detect the above. */
+    uint64_t highest_body_range_end;
+
+    /* Captured from synced_data at finish: the gap-free prefix and the grand total of delivered bytes.
+     * These are what a download resume token reports as continuous_downloaded_bytes and
+     * total_downloaded_bytes, so a test can check the prefix bookkeeping without pausing. */
+    uint64_t num_bytes_delivered;
+    uint64_t num_bytes_delivered_total;
+
     /* Record data from progress_callback() */
     struct {
         uint64_t content_length;          /* Remember progress->content_length */
@@ -289,6 +394,8 @@ struct aws_s3_meta_request_test_results {
         struct aws_array_list metrics;
         /* The array_list of `struct aws_s3_request_metrics *` that the request succeed, to avoid retries counts. */
         struct aws_array_list succeed_metrics;
+        /* The array_list of `struct aws_s3_request_metrics *` that the request failed. */
+        struct aws_array_list fail_metrics;
     } synced_data;
 
     /* record data from the upload_review_callback */
@@ -323,7 +430,7 @@ void aws_s3_meta_request_test_results_clean_up(struct aws_s3_meta_request_test_r
 /* Wait for the correct number of aws_s3_tester_notify_meta_request_finished to be called */
 void aws_s3_tester_wait_for_meta_request_finish(struct aws_s3_tester *tester);
 
-/* Wait forthe correct number of aws_s3_tester_notify_meta_request_shutdown to be called. */
+/* Wait for the correct number of aws_s3_tester_notify_meta_request_shutdown to be called. */
 void aws_s3_tester_wait_for_meta_request_shutdown(struct aws_s3_tester *tester);
 
 /* Notify the tester that a meta request has finished. */
@@ -361,6 +468,13 @@ struct aws_s3_endpoint *aws_s3_tester_mock_endpoint_new(struct aws_s3_tester *te
 /* Create a new meta request for testing meta request functionality in isolation. test_results and client are optional.
  * If client is not specified, a new mock client will be created for the meta request. */
 struct aws_s3_meta_request *aws_s3_tester_mock_meta_request_new(struct aws_s3_tester *tester);
+
+/* Like aws_s3_tester_mock_meta_request_new, but lets the caller supply per-request options
+ * (e.g. part_size, recv_filepath). options->message is filled in with a dummy request if NULL.
+ * No client is attached, so options that require one (e.g. send_filepath) are not supported. */
+struct aws_s3_meta_request *aws_s3_tester_mock_meta_request_new_with_options(
+    struct aws_s3_tester *tester,
+    struct aws_s3_meta_request_options *options);
 
 void aws_s3_create_test_buffer(struct aws_allocator *allocator, size_t buffer_size, struct aws_byte_buf *out_buf);
 
@@ -450,14 +564,6 @@ int aws_s3_tester_send_get_object_meta_request(
     uint32_t flags,
     struct aws_s3_meta_request_test_results *out_results);
 
-/* Avoid using this function as it will soon go away.  Use aws_s3_tester_send_meta_request_with_options instead.*/
-int aws_s3_tester_send_put_object_meta_request(
-    struct aws_s3_tester *tester,
-    struct aws_s3_client *client,
-    uint32_t object_size_mb,
-    uint32_t flags,
-    struct aws_s3_meta_request_test_results *out_results);
-
 int aws_s3_tester_validate_get_object_results(
     struct aws_s3_meta_request_test_results *meta_request_test_results,
     uint32_t flags);
@@ -472,7 +578,7 @@ int aws_s3_tester_validate_put_object_results(
 void aws_s3_tester_wait_for_client_shutdown(struct aws_s3_tester *tester);
 
 /*
- * Value to populate test stream with. Useful for cases where we need to verify that cheksums fail.
+ * Value to populate test stream with. Useful for cases where we need to verify that checksums fail.
  */
 enum aws_s3_test_stream_value {
     TEST_STREAM_VALUE_1,
@@ -486,11 +592,47 @@ struct aws_input_stream *aws_s3_test_input_stream_new_with_value_type(
     size_t length,
     enum aws_s3_test_stream_value stream_value);
 
-/* Add g_upload_folder to the file path to make sure we get all the non-pre-exist files in the same folder. */
+/* g_upload_folder + file_path. Every upload key goes through this or g_put_object_prefix, never a literal path. */
 int aws_s3_tester_upload_file_path_init(
     struct aws_allocator *allocator,
     struct aws_byte_buf *out_path_buffer,
     struct aws_byte_cursor file_path);
+
+/* Every object the tester uploads (aws_input_stream_tester, AWS_AUTOGEN_LOREM_IPSUM) and every pre-existing-*
+ * fixture (test_helper.py) is the same repeating text from offset 0, so the expected byte at any object offset is
+ * known without going through the client. Its period, 446 = 2 * 223, divides no power-of-two part size, so no two
+ * parts of an object are identical. */
+
+/* Append the `length` pattern bytes found at `object_offset`. */
+int aws_s3_tester_pattern_append(struct aws_byte_buf *dest, uint64_t object_offset, size_t length);
+
+/* CRC64NVME of the pattern over [object_offset, object_offset + length), computed without materializing it. */
+uint64_t aws_s3_tester_pattern_crc64nvme(uint64_t object_offset, uint64_t length);
+
+/* For tests that drive their own GET: check the body-callback bytes against the pattern. Set
+ * results->verify_body_against_pattern before binding so the callback keeps the running CRC. Body callback only. */
+int aws_s3_tester_verify_body_against_pattern(struct aws_s3_meta_request_test_results *results);
+
+/* Full-object checksums: computed over the source and sent in the x-amz-checksum-<algorithm> header, so S3 fails
+ * CompleteMultipartUpload if the assembled object differs. send_meta_request_with_options callers use
+ * put_options.full_object_checksum; the two helpers below are for hand-built PutObject messages. */
+
+/* Base64 checksum of the rest of `input_stream`. Consumes it without rewinding; if the stream cannot seek
+ * (aws_s3_test_input_stream), hash a second instance instead. */
+int aws_s3_tester_encoded_checksum_of_stream(
+    struct aws_allocator *allocator,
+    struct aws_input_stream *input_stream,
+    enum aws_s3_checksum_algorithm algorithm,
+    struct aws_byte_buf *out_encoded_checksum);
+
+/* Set x-amz-checksum-<algorithm> on `message` from `source` (same content as the upload; consumed, not released)
+ * and fill `out_checksum_config` with the matching trailer config. */
+int aws_s3_tester_set_full_object_checksum(
+    struct aws_allocator *allocator,
+    struct aws_http_message *message,
+    struct aws_input_stream *source,
+    enum aws_s3_checksum_algorithm algorithm,
+    struct aws_s3_checksum_config *out_checksum_config);
 
 /* Create a file on disk based on the input stream. Return the file path */
 struct aws_string *aws_s3_tester_create_file(
@@ -522,11 +664,14 @@ extern const struct aws_byte_cursor g_pre_existing_object_aes256_10MB;
 extern const struct aws_byte_cursor g_pre_existing_object_async_error_xml;
 extern const struct aws_byte_cursor g_pre_existing_empty_object;
 
-extern const struct aws_byte_cursor g_put_object_prefix;
+/* "/upload/<uuid>" and "/upload/<uuid>/put-object-test", populated on first use. Per process, so concurrent CI
+ * runs sharing the bucket never read each other's uploads. */
+extern struct aws_byte_cursor g_upload_folder;
+extern struct aws_byte_cursor g_put_object_prefix;
 
 /* If `$CRT_S3_TEST_BUCKET_NAME` environment variable is set, use that; otherwise, use aws-c-s3-test-bucket */
 extern struct aws_byte_cursor g_test_bucket_name;
-/* If `$CRT_S3_TEST_BUCKET_NAME` envrionment variable is set, use `$CRT_S3_TEST_BUCKET_NAME-public`; otherwise, use
+/* If `$CRT_S3_TEST_BUCKET_NAME` environment variable is set, use `$CRT_S3_TEST_BUCKET_NAME-public`; otherwise, use
  * aws-c-s3-test-bucket-public
  */
 extern struct aws_byte_cursor g_test_public_bucket_name;
