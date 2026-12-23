@@ -772,6 +772,7 @@ struct aws_s3_client *aws_s3_client_new(
     aws_atomic_init_int(&client->stats.num_requests_streaming_response, 0);
     aws_atomic_init_int(&client->next_write_loop_index, 0);
     aws_atomic_init_int(&client->num_pending_writes, 0);
+    aws_atomic_init_int(&client->first_operation_emitted, 0);
 
     *((uint32_t *)&client->max_active_connections_override) = client_config->max_active_connections_override;
 
