@@ -327,8 +327,9 @@ struct aws_s3_client {
      * copies this and ORs in its own per-request flags (see aws_s3_meta_request_init_base). */
     uint32_t feature_ids;
 
-    /* Set once the first meta request is created, so CLIENT_CREATED_FOR_OP (Al) is emitted once. */
-    bool first_operation_emitted;
+    /* Claimed by the first meta request created on this client, so CLIENT_CREATED_FOR_OP (Al) is emitted once.
+     * Written from whichever thread creates the first meta request, so access is atomic. */
+    struct aws_atomic_var first_operation_emitted;
 
     /**
      * Optional.

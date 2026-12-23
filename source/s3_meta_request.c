@@ -688,9 +688,9 @@ int aws_s3_meta_request_init_base(
         meta_request->feature_ids = client->feature_ids;
 
         /* Al: tag only the first HTTP request of the first meta-request, not every part.
-         * Stored on the client (first meta-request) and meta-request (first part). */
-        if (!client->first_operation_emitted) {
-            client->first_operation_emitted = true;
+         * Claim the client-wide flag atomically: concurrent meta requests may race to be first. */
+        size_t expected_first_operation_emitted = 0;
+        if (aws_atomic_compare_exchange_int(&client->first_operation_emitted, &expected_first_operation_emitted, 1)) {
             meta_request->first_request_for_new_client = true;
         }
     }

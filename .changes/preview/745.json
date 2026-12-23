@@ -1,0 +1,5 @@
+{
+    "pr": 745,
+    "type": "fix",
+    "summary": "data race on first_operation_emitted from multi-thread make meta requests"
+}
