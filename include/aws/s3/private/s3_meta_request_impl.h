@@ -381,6 +381,9 @@ struct aws_s3_meta_request {
 
         /* Data for async-writes. */
         struct aws_s3_async_write_data {
+            /* Set by the first write or initial buffer. Stays set when the buffer moves to an UploadPart. */
+            bool started;
+
             /* Whether a part request can be sent (we have 1 part's worth of data, or EOF) */
             bool ready_to_send;
 

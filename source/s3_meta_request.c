@@ -4370,6 +4370,46 @@ static void s_s3_meta_request_on_async_write_buffer_reserved(void *user_data) {
     aws_s3_meta_request_release(meta_request);
 }
 
+int aws_s3_meta_request_set_initial_write_buffer(
+    struct aws_s3_meta_request *meta_request,
+    struct aws_s3_buffer_ticket *ticket,
+    size_t initial_length) {
+
+    AWS_ERROR_PRECONDITION(meta_request);
+    AWS_ERROR_PRECONDITION(ticket && ticket->vtable && ticket->vtable->claim);
+    AWS_ERROR_PRECONDITION(meta_request->request_body_using_async_writes, AWS_ERROR_INVALID_STATE);
+    AWS_ERROR_PRECONDITION(initial_length < meta_request->part_size);
+
+    /* A custom ticket can run caller code. Keep its callbacks outside the meta request lock. */
+    const struct aws_byte_buf buffer = aws_s3_buffer_ticket_claim(ticket);
+    AWS_ERROR_PRECONDITION(buffer.buffer && buffer.capacity == meta_request->part_size);
+    aws_s3_buffer_ticket_acquire(ticket);
+
+    int error_code = AWS_ERROR_SUCCESS;
+    /* BEGIN CRITICAL SECTION */
+    aws_s3_meta_request_lock_synced_data(meta_request);
+    if (aws_s3_meta_request_has_finish_result_synced(meta_request)) {
+        error_code = AWS_ERROR_S3_REQUEST_HAS_COMPLETED;
+    } else if (meta_request->synced_data.async_write.started) {
+        error_code = AWS_ERROR_INVALID_STATE;
+    } else {
+        /* The ticket owns the memory. The first part takes it through the normal async-write path. */
+        struct aws_s3_async_write_data *async_write = &meta_request->synced_data.async_write;
+        async_write->started = true;
+        async_write->buffered_data_ticket = ticket;
+        async_write->buffered_data = aws_byte_buf_from_empty_array(buffer.buffer, buffer.capacity);
+        async_write->buffered_data.len = initial_length;
+    }
+    aws_s3_meta_request_unlock_synced_data(meta_request);
+    /* END CRITICAL SECTION */
+
+    if (error_code != AWS_ERROR_SUCCESS) {
+        aws_s3_buffer_ticket_release(ticket);
+        return aws_raise_error(error_code);
+    }
+    return AWS_OP_SUCCESS;
+}
+
 struct aws_s3_meta_request_poll_write_result aws_s3_meta_request_poll_write(
     struct aws_s3_meta_request *meta_request,
     struct aws_byte_cursor data,
@@ -4426,7 +4466,7 @@ struct aws_s3_meta_request_poll_write_result aws_s3_meta_request_poll_write(
         meta_request->synced_data.async_write.waker_user_data = user_data;
         result.is_pending = true;
     } else {
-        /* write call is OK */
+        meta_request->synced_data.async_write.started = true;
 
         /* If we don't already have a buffer, grab one from the pool. */
         if (meta_request->synced_data.async_write.buffered_data_ticket == NULL) {

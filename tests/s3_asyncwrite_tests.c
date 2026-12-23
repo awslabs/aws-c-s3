@@ -12,6 +12,7 @@
 #include <aws/common/encoding.h>
 #include <aws/io/event_loop.h>
 #include <aws/s3/private/s3_default_buffer_pool.h>
+#include <aws/s3/private/s3_request.h>
 #include <aws/s3/private/s3_util.h>
 #include <aws/testing/aws_test_harness.h>
 
@@ -217,6 +218,173 @@ static int s_basic_asyncwrite(
     ASSERT_SUCCESS(s_asyncwrite_tester_clean_up(&tester));
     return 0;
 };
+
+static struct aws_byte_buf s_initial_buffer_claim(struct aws_s3_buffer_ticket *ticket) {
+    return *(struct aws_byte_buf *)ticket->impl;
+}
+
+static void s_initial_buffer_destroy(void *user_data) {
+    bool *released = user_data;
+    *released = true;
+}
+
+static struct aws_s3_buffer_ticket_vtable s_initial_buffer_vtable = {.claim = s_initial_buffer_claim};
+
+/* Create an upload without submitting it to the client. The test drives update() and prepare_request(). */
+static int s_new_local_asyncwrite(
+    struct aws_s3_tester *tester,
+    size_t part_size,
+    struct aws_s3_meta_request **out_meta_request) {
+
+    struct aws_s3_client_config config = {.tls_mode = AWS_MR_TLS_DISABLED};
+    ASSERT_SUCCESS(aws_s3_tester_bind_client(tester, &config, AWS_S3_TESTER_BIND_CLIENT_REGION));
+    struct aws_s3_client *client = aws_s3_client_new(tester->allocator, &config);
+    ASSERT_NOT_NULL(client);
+    struct aws_http_message *message = aws_s3_tester_dummy_http_request_new(tester);
+    ASSERT_SUCCESS(aws_http_message_set_request_method(message, aws_http_method_put));
+    struct aws_s3_meta_request_options options = {
+        .type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .message = message,
+        .send_using_async_writes = true,
+    };
+
+    *out_meta_request =
+        aws_s3_meta_request_auto_ranged_put_new(tester->allocator, client, part_size, false, 0, 0, &options);
+    ASSERT_NOT_NULL(*out_meta_request);
+    aws_http_message_release(message);
+    aws_s3_client_release(client);
+    return AWS_OP_SUCCESS;
+}
+
+AWS_TEST_CASE(test_s3_asyncwrite_initial_buffer, s_test_s3_asyncwrite_initial_buffer)
+static int s_test_s3_asyncwrite_initial_buffer(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+    uint8_t bytes[8] = "abc";
+    struct aws_byte_buf buffer = aws_byte_buf_from_empty_array(bytes, sizeof(bytes));
+    struct aws_s3_buffer_ticket ticket = {.vtable = &s_initial_buffer_vtable, .impl = &buffer};
+    bool released = false;
+    aws_ref_count_init(&ticket.ref_count, &released, s_initial_buffer_destroy);
+
+    struct aws_s3_meta_request *meta_request = NULL;
+    ASSERT_SUCCESS(s_new_local_asyncwrite(&tester, sizeof(bytes), &meta_request));
+    ASSERT_SUCCESS(aws_s3_meta_request_set_initial_write_buffer(meta_request, &ticket, 3));
+    aws_s3_buffer_ticket_release(&ticket);
+    ASSERT_FALSE(released);
+
+    /* This write fills the first part and waits for the scheduler before writing the tail. */
+    struct aws_future_void *write_future =
+        aws_s3_meta_request_write(meta_request, aws_byte_cursor_from_c_str("defghijk"), true /*eof*/);
+    ASSERT_FALSE(aws_future_void_is_done(write_future));
+
+    /* Stand in for a successful CreateMultipartUpload. */
+    struct aws_s3_request *create = NULL;
+    ASSERT_TRUE(aws_s3_meta_request_update(meta_request, 0, &create));
+    ASSERT_NOT_NULL(create);
+    ASSERT_INT_EQUALS(AWS_S3_REQUEST_TYPE_CREATE_MULTIPART_UPLOAD, create->request_type);
+    create->send_data.response_headers = aws_http_headers_new(allocator);
+    create->send_data.response_body = aws_byte_buf_from_c_str(
+        "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>");
+    aws_s3_meta_request_finished_request(meta_request, create, AWS_ERROR_SUCCESS);
+    aws_s3_request_release(create);
+
+    struct aws_s3_request *part = NULL;
+    ASSERT_TRUE(aws_s3_meta_request_update(meta_request, 0, &part));
+    ASSERT_NOT_NULL(part);
+    ASSERT_INT_EQUALS(AWS_S3_REQUEST_TYPE_UPLOAD_PART, part->request_type);
+    ASSERT_PTR_EQUALS(&ticket, part->ticket);
+    ASSERT_PTR_EQUALS(bytes, part->request_body.buffer);
+    ASSERT_BIN_ARRAYS_EQUALS("abcdefgh", sizeof(bytes), part->request_body.buffer, part->request_body.len);
+
+    struct aws_future_void *prepared = meta_request->vtable->prepare_request(part);
+    ASSERT_TRUE(aws_future_void_wait(prepared, TIMEOUT_NANOS));
+    ASSERT_INT_EQUALS(AWS_ERROR_SUCCESS, aws_future_void_get_error(prepared));
+    aws_future_void_release(prepared);
+    ASSERT_FALSE(released);
+    part->send_data.response_headers = aws_http_headers_new(allocator);
+    ASSERT_SUCCESS(
+        aws_http_headers_set(part->send_data.response_headers, g_etag_header_name, aws_byte_cursor_from_c_str("etag")));
+    aws_s3_meta_request_finished_request(meta_request, part, AWS_ERROR_SUCCESS);
+    aws_s3_request_release(part);
+    ASSERT_TRUE(released);
+
+    /* The remainder must go into a different buffer from the client's pool. */
+    ASSERT_TRUE(aws_future_void_wait(write_future, TIMEOUT_NANOS));
+    ASSERT_INT_EQUALS(AWS_ERROR_SUCCESS, aws_future_void_get_error(write_future));
+    aws_future_void_release(write_future);
+    ASSERT_TRUE(aws_s3_meta_request_update(meta_request, 0, &part));
+    ASSERT_NOT_NULL(part);
+    ASSERT_UINT_EQUALS(2, part->part_number);
+    ASSERT_TRUE(part->request_body.buffer != bytes);
+    ASSERT_BIN_ARRAYS_EQUALS("ijk", 3, part->request_body.buffer, part->request_body.len);
+    aws_s3_request_release(part);
+
+    aws_s3_meta_request_release(meta_request);
+    aws_s3_tester_clean_up(&tester);
+    return 0;
+}
+
+AWS_TEST_CASE(test_s3_asyncwrite_initial_buffer_errors, s_test_s3_asyncwrite_initial_buffer_errors)
+static int s_test_s3_asyncwrite_initial_buffer_errors(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+    uint8_t bytes[8] = "abc";
+    struct aws_byte_buf buffer = aws_byte_buf_from_empty_array(bytes, sizeof(bytes));
+    struct aws_s3_buffer_ticket ticket = {.vtable = &s_initial_buffer_vtable, .impl = &buffer};
+    bool released = false;
+    aws_ref_count_init(&ticket.ref_count, &released, s_initial_buffer_destroy);
+
+    struct aws_s3_meta_request *meta_request = aws_s3_tester_mock_meta_request_new(&tester);
+    ASSERT_ERROR(AWS_ERROR_INVALID_STATE, aws_s3_meta_request_set_initial_write_buffer(meta_request, &ticket, 3));
+    aws_s3_meta_request_release(meta_request);
+
+    ASSERT_SUCCESS(s_new_local_asyncwrite(&tester, sizeof(bytes), &meta_request));
+    ASSERT_ERROR(
+        AWS_ERROR_INVALID_ARGUMENT, aws_s3_meta_request_set_initial_write_buffer(meta_request, &ticket, sizeof(bytes)));
+    buffer.capacity = sizeof(bytes) - 1;
+    ASSERT_ERROR(AWS_ERROR_INVALID_ARGUMENT, aws_s3_meta_request_set_initial_write_buffer(meta_request, &ticket, 3));
+    buffer.capacity = sizeof(bytes);
+    ASSERT_SUCCESS(aws_s3_meta_request_set_initial_write_buffer(meta_request, &ticket, 3));
+    ASSERT_ERROR(AWS_ERROR_INVALID_STATE, aws_s3_meta_request_set_initial_write_buffer(meta_request, &ticket, 0));
+
+    /* Cancel before any part takes the ticket. The meta request must release its reference. */
+    aws_s3_meta_request_cancel(meta_request);
+    ASSERT_ERROR(
+        AWS_ERROR_S3_REQUEST_HAS_COMPLETED, aws_s3_meta_request_set_initial_write_buffer(meta_request, &ticket, 0));
+    aws_s3_buffer_ticket_release(&ticket);
+    ASSERT_FALSE(released);
+    aws_s3_meta_request_release(meta_request);
+    ASSERT_TRUE(released);
+    aws_s3_tester_clean_up(&tester);
+    return 0;
+}
+
+AWS_TEST_CASE(test_s3_asyncwrite_initial_buffer_after_write, s_test_s3_asyncwrite_initial_buffer_after_write)
+static int s_test_s3_asyncwrite_initial_buffer_after_write(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+    struct aws_s3_tester tester;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+    struct aws_s3_meta_request *meta_request = NULL;
+    ASSERT_SUCCESS(s_new_local_asyncwrite(&tester, 8, &meta_request));
+
+    struct aws_future_void *write_future =
+        aws_s3_meta_request_write(meta_request, aws_byte_cursor_from_c_str("abc"), false /*eof*/);
+    ASSERT_TRUE(aws_future_void_wait(write_future, TIMEOUT_NANOS));
+    ASSERT_INT_EQUALS(AWS_ERROR_SUCCESS, aws_future_void_get_error(write_future));
+    aws_future_void_release(write_future);
+
+    /* Even the current ticket cannot be used to rewind data already accepted by write(). */
+    struct aws_s3_async_write_data *async_write = &meta_request->synced_data.async_write;
+    ASSERT_ERROR(
+        AWS_ERROR_INVALID_STATE,
+        aws_s3_meta_request_set_initial_write_buffer(meta_request, async_write->buffered_data_ticket, 0));
+    ASSERT_BIN_ARRAYS_EQUALS("abc", 3, async_write->buffered_data.buffer, async_write->buffered_data.len);
+    aws_s3_meta_request_release(meta_request);
+    aws_s3_tester_clean_up(&tester);
+    return 0;
+}
 
 AWS_TEST_CASE(test_s3_asyncwrite_empty_file, s_test_s3_asyncwrite_empty_file)
 static int s_test_s3_asyncwrite_empty_file(struct aws_allocator *allocator, void *ctx) {

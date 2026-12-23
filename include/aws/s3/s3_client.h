@@ -1166,6 +1166,7 @@ struct aws_s3_meta_request_options {
      * Optional - EXPERIMENTAL/UNSTABLE
      * Set this to send request body data using the async aws_s3_meta_request_poll_write()
      * or aws_s3_meta_request_write() functions.
+     * If you already buffered part of the body, see aws_s3_meta_request_set_initial_write_buffer().
      * Use this when outgoing data will be produced in asynchronous chunks,
      * and you're not sure when (if ever) each chunk will be ready.
      *
@@ -1498,6 +1499,29 @@ AWS_S3_API
 struct aws_s3_meta_request *aws_s3_client_make_meta_request(
     struct aws_s3_client *client,
     const struct aws_s3_meta_request_options *options);
+
+/**
+ * Start an async upload with a partially filled first part, without copying its contents.
+ * Call at most once, before the first aws_s3_meta_request_write() or aws_s3_meta_request_poll_write().
+ * Subsequent writes append to this buffer until the first part fills or EOF is signaled.
+ * Later parts use the client's buffer pool as usual.
+ *
+ * @param meta_request   A PUT_OBJECT meta request created with `send_using_async_writes` set.
+ * @param ticket         A ticket for a writable buffer with capacity equal to the request's part size.
+ * @param initial_length Number of bytes already in the buffer. Must be less than the part size.
+ *                       Do not pass these bytes to write() again.
+ *
+ * On success, the client acquires its own reference to the ticket. The caller may release its reference
+ * immediately and must not access the buffer while the client holds it, including during retries.
+ * On failure, no reference is retained and the write state is unchanged. Returns AWS_OP_SUCCESS or AWS_OP_ERR.
+ *
+ * WARNING: This feature is experimental.
+ */
+AWS_S3_API
+int aws_s3_meta_request_set_initial_write_buffer(
+    struct aws_s3_meta_request *meta_request,
+    struct aws_s3_buffer_ticket *ticket,
+    size_t initial_length);
 
 /**
  * The result of an `aws_s3_meta_request_poll_write()` call.
