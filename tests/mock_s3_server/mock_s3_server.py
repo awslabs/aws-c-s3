@@ -32,6 +32,9 @@ MOCK_REQUEST_ID_HEADER = "x-mock-request-id"
 # per run of that test, so growth over the server's lifetime is negligible.
 CHECKSUM_RETRY_ATTEMPTS = {}
 
+# Same, for the attempts seen on /get_object_error_retry.
+ERROR_RETRY_ATTEMPTS = {}
+
 
 base_dir = os.path.dirname(os.path.realpath(__file__))
 
@@ -445,6 +448,18 @@ def handle_get_object(wrapper, request, parsed_path, head_request=False):
         if attempts == 1:
             wrapper.info("Force retry on the request")
             response_config.force_retry = True
+
+    if parsed_path.path == "/get_object_error_retry":
+        # 10 byte object, where the first attempt gets a 503 whose body is larger than the object.
+        request_id = get_request_header_value(request, MOCK_REQUEST_ID_HEADER)
+        if request_id is None:
+            raise ValueError(
+                f"{parsed_path.path} needs the {MOCK_REQUEST_ID_HEADER} header to count attempts")
+        attempts = ERROR_RETRY_ATTEMPTS.get(request_id, 0) + 1
+        ERROR_RETRY_ATTEMPTS[request_id] = attempts
+        if attempts == 1:
+            return ResponseConfig("/get_object_error_retry_503", request=request)
+        return response_config
 
     if (parsed_path.path == "/get_object_invalid_response_missing_content_range" or
         parsed_path.path == "/get_object_invalid_response_missing_etags" or
