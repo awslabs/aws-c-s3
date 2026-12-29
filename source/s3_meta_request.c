@@ -2252,20 +2252,25 @@ static int s_s3_meta_request_headers_block_done(
      * Compare against the reserved buffer size (part_range_end - part_range_start + 1) rather than part_size,
      * because when object_size_hint is provided the buffer is sized to min(hint, part_size), which may be
      * smaller than part_size. Using part_size here would miss the case where hint < content_length <= part_size.
+     *
+     * Only successful responses matter here. The Content-Length of an error response describes the error body, which
+     * goes to its own dynamic buffer, so it must not hide the real error.
      */
     struct aws_s3_meta_request *meta_request = request->meta_request;
     AWS_PRECONDITION(meta_request);
 
+    bool successful_response =
+        s_s3_meta_request_error_code_from_response_status(request->send_data.response_status) == AWS_ERROR_SUCCESS;
+
     /* Check if we need to create a `request_level_combine_sum` or not */
     if (meta_request->checksum_config.validate_response_checksum &&
-        request->request_type == AWS_S3_REQUEST_TYPE_GET_OBJECT &&
-        s_s3_meta_request_error_code_from_response_status(request->send_data.response_status) == AWS_ERROR_SUCCESS) {
+        request->request_type == AWS_S3_REQUEST_TYPE_GET_OBJECT && successful_response) {
         if (s_ensure_part_combine_sum(meta_request, request)) {
             return AWS_OP_ERR;
         }
     }
 
-    if (request->request_type == AWS_S3_REQUEST_TYPE_GET_OBJECT &&
+    if (successful_response && request->request_type == AWS_S3_REQUEST_TYPE_GET_OBJECT &&
         request->request_tag == AWS_S3_AUTO_RANGE_GET_REQUEST_TYPE_GET_OBJECT_WITH_PART_NUMBER_1) {
         uint64_t content_length;
         uint64_t reserved_size = request->part_range_end - request->part_range_start + 1;
