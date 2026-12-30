@@ -186,6 +186,7 @@ static struct aws_http_connection_manager *s_s3_endpoint_create_http_connection_
     manager_options.proxy_ev_settings = proxy_ev_settings;
     manager_options.network_interface_names_array = network_interface_names_array;
     manager_options.num_network_interface_names = num_network_interface_names;
+    manager_options.drop_unhealthy_addresses = true;
     if (monitoring_options != NULL) {
         manager_options.monitoring_options = monitoring_options;
     }
