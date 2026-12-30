@@ -2609,6 +2609,17 @@ void aws_s3_meta_request_send_request_finish_default(
         aws_s3_meta_request_unlock_synced_data(meta_request);
         /* END CRITICAL SECTION */
 
+        // 503 => penalize host address within the connection manager and host resolver scope
+        if (error_code == AWS_ERROR_S3_SLOW_DOWN) {
+            struct aws_http_connection_manager *manager = connection->endpoint->http_connection_manager;
+            const struct aws_socket_endpoint *endpoint =
+                aws_http_connection_get_remote_endpoint(connection->http_connection);
+            if (endpoint != NULL) {
+                struct aws_byte_cursor address_cursor = aws_byte_cursor_from_c_str(endpoint->address);
+                aws_http_connection_manager_penalize_unhealthy_address(manager, address_cursor);
+            }
+        }
+
         /* If the request failed due to an invalid (ie: unrecoverable) response status, or the meta request already
          * has a result, then make sure that this request isn't retried. */
         if (error_code == AWS_ERROR_S3_INVALID_RESPONSE_STATUS ||
