@@ -4281,6 +4281,106 @@ TEST_CASE(resume_list_parts_failed_mock_server) {
     return AWS_OP_SUCCESS;
 }
 
+/* The multipart upload in the resume token is gone (aborted while paused, or removed by a lifecycle rule) and parts are
+ * left to upload. ListParts answers 404 NoSuchUpload, so the resume starts a new multipart upload and uploads every
+ * part, instead of failing. */
+TEST_CASE(resume_no_such_upload_mock_server) {
+    (void)ctx;
+
+    struct aws_s3_tester tester;
+    size_t num_parts = 4;
+    ASSERT_SUCCESS(aws_s3_tester_init(allocator, &tester));
+    struct aws_s3_tester_client_options client_options = {
+        .part_size = MB_TO_BYTES(8),
+        .tls_usage = AWS_S3_TLS_DISABLED,
+    };
+
+    struct aws_s3_client *client = NULL;
+    ASSERT_SUCCESS(aws_s3_tester_client_new(&tester, &client_options, &client));
+
+    struct aws_byte_cursor object_path = aws_byte_cursor_from_c_str("/resume_no_such_upload");
+    struct aws_s3_upload_resume_token_options token_options = {
+        .upload_id = aws_byte_cursor_from_c_str("upload_id"),
+        .part_size = client_options.part_size,
+        .total_num_parts = num_parts,
+        .num_parts_completed = 1,
+    };
+    struct aws_s3_meta_request_resume_token *token =
+        aws_s3_meta_request_resume_token_new_upload(allocator, &token_options);
+
+    struct aws_s3_tester_meta_request_options put_options = {
+        .allocator = allocator,
+        .meta_request_type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT,
+        .client = client,
+        .checksum_algorithm = AWS_SCA_CRC32,
+        .validate_get_response_checksum = false,
+        .put_options =
+            {
+                .object_size_mb = (uint32_t)num_parts * 8, /* Make sure we have exactly 4 parts */
+                .object_path_override = object_path,
+                .resume_token = token,
+            },
+        .mock_server = true,
+    };
+    struct aws_s3_meta_request_test_results out_results;
+    aws_s3_meta_request_test_results_init(&out_results, allocator);
+
+    ASSERT_SUCCESS(aws_s3_tester_send_meta_request_with_options(&tester, &put_options, &out_results));
+    ASSERT_UINT_EQUALS(AWS_ERROR_SUCCESS, out_results.finished_error_code);
+
+    /* The only failed request is the ListParts that found no upload. */
+    ASSERT_UINT_EQUALS(1, aws_array_list_length(&out_results.synced_data.fail_metrics));
+    struct aws_s3_request_metrics *failed_metrics = NULL;
+    ASSERT_SUCCESS(aws_array_list_get_at(&out_results.synced_data.fail_metrics, (void **)&failed_metrics, 0));
+    enum aws_s3_request_type failed_type = 0;
+    aws_s3_request_metrics_get_request_type(failed_metrics, &failed_type);
+    ASSERT_UINT_EQUALS(AWS_S3_REQUEST_TYPE_LIST_PARTS, failed_type);
+    int failed_status = 0;
+    ASSERT_SUCCESS(aws_s3_request_metrics_get_response_status_code(failed_metrics, &failed_status));
+    ASSERT_INT_EQUALS(AWS_HTTP_STATUS_CODE_404_NOT_FOUND, failed_status);
+
+    /* A new multipart upload was created, and every part went to it, not to the upload in the token. */
+    size_t create_count = 0;
+    size_t part_count = 0;
+    size_t complete_count = 0;
+    for (size_t i = 0; i < aws_array_list_length(&out_results.synced_data.succeed_metrics); ++i) {
+        struct aws_s3_request_metrics *metrics = NULL;
+        ASSERT_SUCCESS(aws_array_list_get_at(&out_results.synced_data.succeed_metrics, (void **)&metrics, i));
+        enum aws_s3_request_type request_type = 0;
+        aws_s3_request_metrics_get_request_type(metrics, &request_type);
+        switch (request_type) {
+            case AWS_S3_REQUEST_TYPE_CREATE_MULTIPART_UPLOAD:
+                ++create_count;
+                break;
+            case AWS_S3_REQUEST_TYPE_UPLOAD_PART: {
+                ++part_count;
+                const struct aws_string *path_query = NULL;
+                aws_s3_request_metrics_get_request_path_query(metrics, &path_query);
+                struct aws_byte_cursor path_query_cur = aws_byte_cursor_from_string(path_query);
+                struct aws_byte_cursor new_upload_id = aws_byte_cursor_from_c_str("uploadId=defaultID");
+                struct aws_byte_cursor found;
+                ASSERT_SUCCESS(aws_byte_cursor_find_exact(&path_query_cur, &new_upload_id, &found));
+                break;
+            }
+            case AWS_S3_REQUEST_TYPE_COMPLETE_MULTIPART_UPLOAD:
+                ++complete_count;
+                break;
+            default:
+                break;
+        }
+    }
+    ASSERT_UINT_EQUALS(1, create_count);
+    ASSERT_UINT_EQUALS(num_parts, part_count);
+    ASSERT_UINT_EQUALS(1, complete_count);
+
+    aws_s3_meta_request_test_results_clean_up(&out_results);
+    aws_s3_meta_request_resume_token_release(token);
+    aws_s3_client_release(client);
+    aws_s3_tester_clean_up(&tester);
+
+    return AWS_OP_SUCCESS;
+}
+
 TEST_CASE(resume_after_finished_mock_server) {
     (void)ctx;
 
