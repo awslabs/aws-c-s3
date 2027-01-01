@@ -1651,6 +1651,49 @@ on_done:
     aws_mem_release(request_prep->allocator, request_prep);
 }
 
+/* True if a ListParts request failed because S3 no longer has the multipart upload (404 NoSuchUpload), and no part
+ * from the resumed upload has been recorded. */
+static bool s_list_parts_failed_with_no_such_upload(struct aws_s3_request *request) {
+    struct aws_s3_auto_ranged_put *auto_ranged_put = request->meta_request->impl;
+
+    if (request->send_data.response_status != AWS_HTTP_STATUS_CODE_404_NOT_FOUND) {
+        return false;
+    }
+
+    if (aws_array_list_length(&auto_ranged_put->synced_data.part_list) > 0) {
+        return false;
+    }
+
+    struct aws_byte_cursor xml_doc = aws_byte_cursor_from_buf(&request->send_data.response_body);
+    struct aws_byte_cursor error_code_string = {0};
+    const char *xml_path[] = {"Error", "Code", NULL};
+    if (xml_doc.len == 0 ||
+        aws_xml_get_body_at_path(request->allocator, xml_doc, xml_path, &error_code_string) != AWS_OP_SUCCESS) {
+        return false;
+    }
+
+    return aws_byte_cursor_eq_c_str(&error_code_string, "NoSuchUpload");
+}
+
+/* Forget the multipart upload from the resume token, so the update loop sends CreateMultipartUpload and uploads every
+ * part, as it does for a request without a resume token. */
+static void s_restart_as_new_multipart_upload_synced(struct aws_s3_auto_ranged_put *auto_ranged_put) {
+    ASSERT_SYNCED_DATA_LOCK_HELD(&auto_ranged_put->base);
+
+    auto_ranged_put->synced_data.list_parts_error_code = AWS_ERROR_SUCCESS;
+
+    aws_string_destroy(auto_ranged_put->upload_id);
+    auto_ranged_put->upload_id = NULL;
+
+    /* These came from the initial request, standing in for the CreateMultipartUpload response. The real response
+     * replaces them. */
+    aws_http_headers_release(auto_ranged_put->synced_data.needed_response_headers);
+    auto_ranged_put->synced_data.needed_response_headers = NULL;
+
+    auto_ranged_put->synced_data.create_multipart_upload_sent = false;
+    auto_ranged_put->synced_data.create_multipart_upload_completed = false;
+}
+
 /* Invoked when no-retry will happen */
 static void s_s3_auto_ranged_put_request_finished(
     struct aws_s3_meta_request *meta_request,
@@ -1739,6 +1782,17 @@ static void s_s3_auto_ranged_put_request_finished(
                         (void *)meta_request);
 
                     aws_s3_meta_request_set_success_synced(meta_request, AWS_HTTP_STATUS_CODE_200_OK);
+                } else if (s_list_parts_failed_with_no_such_upload(request)) {
+                    /* The upload in the token is gone (aborted, or removed by a lifecycle rule while paused) and parts
+                     * are left to upload, so none of the previous work can be reused. Start over as a new multipart
+                     * upload. */
+                    AWS_LOGF_INFO(
+                        AWS_LS_S3_META_REQUEST,
+                        "id=%p: Multipart upload in the resume token no longer exists. Starting a new multipart "
+                        "upload.",
+                        (void *)meta_request);
+
+                    s_restart_as_new_multipart_upload_synced(auto_ranged_put);
                 } else {
                     aws_s3_meta_request_set_fail_synced(meta_request, request, error_code);
                 }

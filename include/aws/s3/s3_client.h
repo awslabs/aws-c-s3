@@ -1657,6 +1657,10 @@ void aws_s3_meta_request_cancel(struct aws_s3_meta_request *meta_request);
  *   find associated MPU id when resuming with that token and num of parts
  *   uploaded equals to total num parts, then operation is a no op. Otherwise
  *   operation fails.
+ * - the MPU in the resume token no longer exists (for example, it was aborted
+ *   while paused, or removed by a lifecycle rule) and parts are left to upload -
+ *   S3 answers ListParts with 404 NoSuchUpload, so a new MPU is created and
+ *   every part is uploaded again, as if there were no resume token.
  * Note: for no op case the call will succeed and finish/shutdown request callbacks will
  *   fire, but on headers callback will not fire.
  * Note: similar to cancel pause does not cancel requests already in flight and
@@ -1706,7 +1710,8 @@ struct aws_s3_upload_resume_token_options {
      * uploads on s3 side.
      * In cases where upload id does not exist (already resumed using this token
      * or pause called after upload completes, etc...) and num_parts_uploaded
-     * equals to total num parts, resume will become a noop.
+     * equals to total num parts, resume will become a noop. If parts are left
+     * to upload, resume starts a new multipart upload instead.
      */
     size_t num_parts_completed;
 };
